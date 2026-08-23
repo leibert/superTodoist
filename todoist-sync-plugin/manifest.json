@@ -1,0 +1,11 @@
+{
+  "id": "todoist-sync",
+  "name": "Todoist Sync",
+  "version": "0.7.0",
+  "description": "Bidirectional task sync between Super Productivity and Todoist.",
+  "manifestVersion": 1,
+  "minSupVersion": "14.0.0",
+  "hooks": ["taskCreated", "taskComplete", "taskUpdate", "taskDelete", "projectListUpdate"],
+  "permissions": ["http"],
+  "allowedHosts": ["api.todoist.com"]
+}
