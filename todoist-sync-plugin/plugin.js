@@ -1,5 +1,14 @@
 console.log('[todoist-sync] plugin.js loaded');
 
+// Exposed on window so external tooling (e.g. a headless-deployment bootstrap
+// script) can read plugin status via page.evaluate() without scraping the DOM.
+window.__todoistSyncStatus = {
+  tokenConfigured: false,
+  lastPollAt: null,
+  lastPollOk: null,
+  lastError: null,
+};
+
 const TOKEN_SECRET_KEY = 'todoistApiToken';
 const TOKEN_INPUT_ID = 'todoist-sync-token-input';
 const INTERVAL_INPUT_ID = 'todoist-sync-interval-input';
@@ -809,8 +818,14 @@ async function pollTodoist() {
 async function runPollSafely() {
   try {
     await pollTodoist();
+    window.__todoistSyncStatus.lastPollAt = Date.now();
+    window.__todoistSyncStatus.lastPollOk = true;
+    window.__todoistSyncStatus.lastError = null;
   } catch (e) {
     console.error('[todoist-sync] poll failed', e);
+    window.__todoistSyncStatus.lastPollAt = Date.now();
+    window.__todoistSyncStatus.lastPollOk = false;
+    window.__todoistSyncStatus.lastError = String((e && e.message) || e);
   }
 }
 
@@ -971,6 +986,7 @@ async function openConfigDialog() {
         const value = tokenInput && tokenInput.value ? tokenInput.value.trim() : '';
         if (value) {
           await PluginAPI.setSecret(TOKEN_SECRET_KEY, value);
+          window.__todoistSyncStatus.tokenConfigured = true;
           console.log('[todoist-sync] token saved. length:', value.length);
         }
 
@@ -1014,6 +1030,7 @@ async function openConfigDialog() {
 
   if (result === 'Clear Token') {
     await PluginAPI.deleteSecret(TOKEN_SECRET_KEY);
+    window.__todoistSyncStatus.tokenConfigured = false;
     console.log('[todoist-sync] token cleared');
     PluginAPI.showSnack({ msg: 'Todoist token cleared.', type: 'INFO' });
     if (_pollTimer) {
@@ -1031,6 +1048,7 @@ if (PluginAPI.onReady) {
   PluginAPI.onReady(async () => {
     console.log('[todoist-sync] onReady fired');
     const token = await PluginAPI.getSecret(TOKEN_SECRET_KEY);
+    window.__todoistSyncStatus.tokenConfigured = !!token;
     console.log('[todoist-sync] token present on load:', !!token);
     if (token) {
       startPolling();

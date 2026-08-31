@@ -1,0 +1,13 @@
+{
+  "name": "todoist-sync-bridge",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Playwright bootstrap that drives a headless Super Productivity instance to keep the Todoist Sync plugin configured and running 24/7.",
+  "main": "bootstrap.js",
+  "scripts": {
+    "start": "node bootstrap.js"
+  },
+  "dependencies": {
+    "playwright": "1.62.1"
+  }
+}

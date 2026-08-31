@@ -1,0 +1,54 @@
+services:
+  sp-web:
+    image: johannesjo/super-productivity:v18.21.1
+    restart: unless-stopped
+    expose:
+      - "80"
+    networks:
+      - internal
+
+  sp-bridge:
+    build: ./bridge
+    restart: unless-stopped
+    depends_on:
+      - sp-web
+    environment:
+      SP_URL: http://sp-web:80/
+      TODOIST_API_TOKEN: ${TODOIST_API_TOKEN}
+      WEBDAV_URL: ${WEBDAV_URL}
+      WEBDAV_USER: ${WEBDAV_USER}
+      WEBDAV_PASSWORD: ${WEBDAV_PASSWORD}
+      SYNC_CONFLICT_DEFAULT: ${SYNC_CONFLICT_DEFAULT:-local}
+      PLUGIN_ZIP_PATH: /data/todoist-sync-plugin.zip
+      PROFILE_DIR: /data/chromium-profile
+      SCREENSHOT_DIR: /data/screenshots
+      HEARTBEAT_FILE: /data/heartbeat
+    volumes:
+      - sp-bridge-profile:/data/chromium-profile
+      - sp-bridge-screenshots:/data/screenshots
+      - ./todoist-sync-plugin.zip:/data/todoist-sync-plugin.zip:ro
+    labels:
+      - "autoheal=true"
+    healthcheck:
+      test: ["CMD", "/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    networks:
+      - internal
+
+  autoheal:
+    image: willfarrell/autoheal:latest
+    restart: unless-stopped
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: autoheal
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+networks:
+  internal:
+
+volumes:
+  sp-bridge-profile:
+  sp-bridge-screenshots:

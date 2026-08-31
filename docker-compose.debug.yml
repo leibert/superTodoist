@@ -1,0 +1,12 @@
+# Visual-inspection override, for use only when needed:
+#   docker compose -f docker-compose.yml -f docker-compose.debug.yml up
+#
+# Runs Chromium headed (via Xvfb) instead of headless, and exposes a noVNC
+# session so you can watch it live in a browser instead of only reading
+# DevTools/logs. Connect to http://localhost:6080/vnc.html?autoconnect=true
+services:
+  sp-bridge:
+    environment:
+      HEADLESS_DEBUG: "true"
+    ports:
+      - "6080:6080"
