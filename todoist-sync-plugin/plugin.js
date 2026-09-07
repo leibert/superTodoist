@@ -326,6 +326,77 @@ async function reconcileNewProjectsAndTags() {
   }
 }
 
+/** Closes a Todoist task and marks it as such in the map, so repeated
+ * reconciliation passes don't keep re-closing an already-closed task. Best
+ * effort: `doneSynced` can get wiped if `pushTaskToTodoist` later rewrites
+ * this same map entry wholesale (e.g. a subsequent content edit) - that just
+ * costs one redundant (harmless) close call on the next pass, not a bug. */
+async function closeReconciledDoneTask(todoistId, spTaskId) {
+  try {
+    await todoistRequest('POST', `/tasks/${todoistId}/close`, undefined);
+    console.log(
+      '[todoist-sync] decision: closed Todoist task',
+      todoistId,
+      '- reason: reconciled local task was already marked done',
+    );
+    const map = await loadMap();
+    if (map.tasks[spTaskId]) {
+      map.tasks[spTaskId] = { ...map.tasks[spTaskId], doneSynced: true };
+      await saveMap(map);
+    }
+  } catch (e) {
+    console.error('[todoist-sync] failed to close reconciled done task on Todoist', spTaskId, e);
+  }
+}
+
+/** Push-side: catches local task changes that never went through the
+ * taskCreated/taskUpdate/taskComplete hooks - notably anything that arrives
+ * through SP's own Nextcloud/WebDAV sync from another device. SP's sync
+ * engine applies incoming remote operations directly to the data store
+ * rather than dispatching the same actions the hooks listen for, so hooks
+ * never fire for them. Covers two cases: a task with no Todoist mapping yet
+ * (never pushed at all), and an already-mapped task whose local state (edits,
+ * or being marked done) moved on since the last time it was pushed. */
+async function reconcileUnmappedTasks() {
+  try {
+    const map = await loadMap();
+    const tasks = await PluginAPI.getTasks();
+    for (const task of tasks) {
+      if (task.repeatCfgId) continue; // recurring tasks are out of scope, same as pushTaskToTodoist
+      const existing = map.tasks[task.id];
+
+      if (!existing || !existing.todoistId || existing.deleted) {
+        const todoistId = await pushTaskToTodoist(
+          task,
+          'reconciliation: found local task with no Todoist mapping',
+        );
+        if (todoistId && task.isDone) {
+          await closeReconciledDoneTask(todoistId, task.id);
+        }
+        continue;
+      }
+
+      // Already mapped - check for local changes since the last push that no
+      // hook caught (e.g. a content edit applied via Nextcloud sync).
+      const localUpdated = task.updated || task.created || 0;
+      if (localUpdated > (existing.updated || 0)) {
+        await pushTaskToTodoist(
+          task,
+          'reconciliation: local task changed since last push (hook did not fire for it)',
+        );
+      }
+
+      // Independent of content drift: catch "marked done elsewhere" the same
+      // way, since that also never fires taskComplete when applied via sync.
+      if (task.isDone && !existing.doneSynced) {
+        await closeReconciledDoneTask(existing.todoistId, task.id);
+      }
+    }
+  } catch (e) {
+    console.error('[todoist-sync] failed to reconcile unmapped tasks', e);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Push: SP -> Todoist
 // ---------------------------------------------------------------------------
@@ -351,6 +422,39 @@ async function getSpTaskById(taskId) {
   if (found) return found;
   const archived = await PluginAPI.getArchivedTasks();
   return archived.find((t) => t.id === taskId) || null;
+}
+
+/** Best-effort anti-duplicate guard for running this plugin actively on more
+ * than one device against the same Todoist account. The id-map syncs via the
+ * same Nextcloud/op-log mechanism as tasks, but on its own separate,
+ * rate-limited/coalesced schedule (see SP's PluginUserPersistenceService) -
+ * so another instance's brand-new task can arrive here via Nextcloud sync
+ * *before* that instance's own map update mapping it to Todoist does. If
+ * reconciliation runs in that narrow window, it would otherwise see "task
+ * exists, no mapping yet" and create a duplicate. Checking for an existing
+ * unmapped Todoist task with matching content first closes most of that
+ * window - not all of it: two instances could still both check before either
+ * has created, since Todoist's API has no atomic check-and-create. */
+async function findUnmappedTodoistTaskByContent(map, content, { projectId, sectionId, parentId }) {
+  try {
+    const query = parentId
+      ? `/tasks?parent_id=${encodeURIComponent(parentId)}`
+      : `/tasks?project_id=${encodeURIComponent(projectId)}`;
+    const remote = await todoistRequest('GET', query);
+    const remoteList = remote.results || (Array.isArray(remote) ? remote : []);
+    const match = remoteList.find((t) => {
+      if (map.todoistTasks[String(t.id)]) return false; // already mapped to some SP task
+      if (t.content !== content) return false;
+      if (!parentId && (t.section_id ? String(t.section_id) : null) !== (sectionId || null)) {
+        return false;
+      }
+      return true;
+    });
+    return match ? String(match.id) : null;
+  } catch (e) {
+    console.error('[todoist-sync] failed to check for existing unmapped Todoist task', e);
+    return null;
+  }
 }
 
 /** Done-state is handled by the complete/delete hooks, not here. */
@@ -418,22 +522,38 @@ async function pushTaskToTodoist(spTask, reason) {
       return existing.todoistId;
     }
 
-    const created = await todoistRequest('POST', '/tasks', {
-      ...contentFields,
-      parent_id: parentTodoistId,
+    const dupTodoistId = await findUnmappedTodoistTaskByContent(map, contentFields.content, {
+      parentId: parentTodoistId,
     });
-    const todoistId = String(created.id);
+    let todoistId;
+    if (dupTodoistId) {
+      todoistId = dupTodoistId;
+      console.log(
+        '[todoist-sync] decision: adopted existing Todoist subtask',
+        todoistId,
+        'under',
+        parentTodoistId,
+        '(matches an unmapped task already there - likely pushed by another active instance) instead of creating a duplicate - reason:',
+        reason,
+      );
+    } else {
+      const created = await todoistRequest('POST', '/tasks', {
+        ...contentFields,
+        parent_id: parentTodoistId,
+      });
+      todoistId = String(created.id);
+      console.log(
+        '[todoist-sync] decision: created Todoist subtask',
+        todoistId,
+        'under',
+        parentTodoistId,
+        '- reason:',
+        reason,
+      );
+    }
     map.tasks[spTask.id] = { todoistId, updated: Date.now() };
     map.todoistTasks[todoistId] = spTask.id;
     await saveMap(map);
-    console.log(
-      '[todoist-sync] decision: created Todoist subtask',
-      todoistId,
-      'under',
-      parentTodoistId,
-      '- reason:',
-      reason,
-    );
     return todoistId;
   }
 
@@ -482,12 +602,28 @@ async function pushTaskToTodoist(spTask, reason) {
     return existing.todoistId;
   }
 
-  const created = await todoistRequest('POST', '/tasks', {
-    ...contentFields,
-    project_id: todoistProjectId,
-    ...(todoistSectionId ? { section_id: todoistSectionId } : {}),
+  const dupTodoistId = await findUnmappedTodoistTaskByContent(map, contentFields.content, {
+    projectId: todoistProjectId,
+    sectionId: todoistSectionId,
   });
-  const todoistId = String(created.id);
+  let todoistId;
+  if (dupTodoistId) {
+    todoistId = dupTodoistId;
+    console.log(
+      '[todoist-sync] decision: adopted existing Todoist task',
+      todoistId,
+      '(matches an unmapped task already there - likely pushed by another active instance) instead of creating a duplicate - reason:',
+      reason,
+    );
+  } else {
+    const created = await todoistRequest('POST', '/tasks', {
+      ...contentFields,
+      project_id: todoistProjectId,
+      ...(todoistSectionId ? { section_id: todoistSectionId } : {}),
+    });
+    todoistId = String(created.id);
+    console.log('[todoist-sync] decision: created Todoist task', todoistId, '- reason:', reason);
+  }
   map.tasks[spTask.id] = {
     todoistId,
     updated: Date.now(),
@@ -496,7 +632,6 @@ async function pushTaskToTodoist(spTask, reason) {
   };
   map.todoistTasks[todoistId] = spTask.id;
   await saveMap(map);
-  console.log('[todoist-sync] decision: created Todoist task', todoistId, '- reason:', reason);
   return todoistId;
 }
 
@@ -590,6 +725,31 @@ async function resolveSpTagId(labelName) {
   return null;
 }
 
+/** Pull-side mirror of findUnmappedTodoistTaskByContent: the same
+ * multi-instance race applies in this direction too - another active
+ * instance can create+map a new Todoist item locally before its map update
+ * (synced separately, see the push-side comment) reaches this instance, so a
+ * poll here could otherwise see "no local mapping yet" and create a
+ * duplicate SP task for it. Only checks active tasks, not the archive -
+ * matching a just-created duplicate there is the case that matters here. */
+async function findUnmappedSpTaskByTitle(map, title, { projectId, parentId }) {
+  try {
+    const tasks = await PluginAPI.getTasks();
+    const match = tasks.find((t) => {
+      const existing = map.tasks[t.id];
+      if (existing && existing.todoistId && !existing.deleted) return false; // already mapped
+      if (t.title !== title) return false;
+      if ((t.parentId || null) !== (parentId || null)) return false;
+      if (!parentId && (t.projectId || null) !== (projectId || null)) return false;
+      return true;
+    });
+    return match ? match.id : null;
+  } catch (e) {
+    console.error('[todoist-sync] failed to check for existing unmapped SP task', e);
+    return null;
+  }
+}
+
 async function applyRemoteTaskChange(item) {
   if (item.due && item.due.is_recurring) return; // recurring tasks out of scope
 
@@ -648,16 +808,49 @@ async function applyRemoteTaskChange(item) {
   const { dueDay, dueWithTime } = fromTodoistDue(item.due);
 
   if (!spTaskId) {
-    const newId = await PluginAPI.addTask({
-      title,
-      notes: item.description || undefined,
+    const dupSpId = await findUnmappedSpTaskByTitle(map, title, {
       projectId,
-      tagIds,
-      parentId: spParentId || undefined,
-      dueDay: dueDay || undefined,
-      isDone: !!item.checked,
-      timeEstimate: todoistDurationToMsForImport(item.duration),
+      parentId: spParentId,
     });
+    let newId;
+    if (dupSpId) {
+      newId = dupSpId;
+      // Bring it fully in line with the incoming item, since it may only
+      // have whatever partial fields the other instance's hook pushed.
+      await PluginAPI.updateTask(newId, {
+        notes: item.description || '',
+        projectId,
+        tagIds,
+        dueDay: dueDay || undefined,
+        dueWithTime: dueWithTime || undefined,
+        isDone: !!item.checked,
+      });
+      console.log(
+        '[todoist-sync] decision: adopted existing unmapped SP task',
+        newId,
+        '(likely created by another active instance) instead of creating a duplicate - reason: new Todoist task',
+        todoistId,
+        'seen on pull',
+      );
+    } else {
+      newId = await PluginAPI.addTask({
+        title,
+        notes: item.description || undefined,
+        projectId,
+        tagIds,
+        parentId: spParentId || undefined,
+        dueDay: dueDay || undefined,
+        isDone: !!item.checked,
+        timeEstimate: todoistDurationToMsForImport(item.duration),
+      });
+      console.log(
+        '[todoist-sync] decision: created SP task',
+        newId,
+        '- reason: new Todoist task',
+        todoistId,
+        'seen on pull',
+      );
+    }
     map.tasks[newId] = {
       todoistId,
       updated: Date.now(),
@@ -666,13 +859,6 @@ async function applyRemoteTaskChange(item) {
     };
     map.todoistTasks[todoistId] = newId;
     await saveMap(map);
-    console.log(
-      '[todoist-sync] decision: created SP task',
-      newId,
-      '- reason: new Todoist task',
-      todoistId,
-      'seen on pull',
-    );
     return;
   }
 
@@ -783,6 +969,7 @@ async function pollTodoist() {
   }
   console.log('[todoist-sync] poll: starting');
   await reconcileNewProjectsAndTags();
+  await reconcileUnmappedTasks();
 
   const state = await loadSyncState();
   const res = await todoistRequest('POST', '/sync', {

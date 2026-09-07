@@ -20,12 +20,22 @@ const path = require('path');
 
 const SP_URL = process.env.SP_URL || 'http://sp-web:80/';
 const TODOIST_API_TOKEN = process.env.TODOIST_API_TOKEN || '';
-const WEBDAV_URL = process.env.WEBDAV_URL || '';
-const WEBDAV_USER = process.env.WEBDAV_USER || '';
-const WEBDAV_PASSWORD = process.env.WEBDAV_PASSWORD || '';
+// SP's dedicated "Nextcloud" sync provider - NOT generic WebDAV. Its "Server
+// URL" is the bare site root (e.g. https://cloud.example.com); SP builds the
+// actual /remote.php/dav/files/<user>/ path itself from URL + username. The
+// password field is explicitly a Nextcloud "App Password" (Nextcloud ->
+// Settings -> Security -> App passwords), not the account login password.
+const NEXTCLOUD_URL = process.env.NEXTCLOUD_URL || '';
+const NEXTCLOUD_USER = process.env.NEXTCLOUD_USER || '';
+const NEXTCLOUD_APP_PASSWORD = process.env.NEXTCLOUD_APP_PASSWORD || '';
+// Folder path *within* the Nextcloud account where SP keeps its sync file -
+// this is SP's own "Sync Folder Path" field, separate from the server URL
+// itself. Left unset, SP defaults it to "super-productivity".
+const NEXTCLOUD_SYNC_FOLDER_PATH = process.env.NEXTCLOUD_SYNC_FOLDER_PATH || '';
 const PLUGIN_ZIP_PATH = process.env.PLUGIN_ZIP_PATH || '/data/todoist-sync-plugin.zip';
 const PROFILE_DIR = process.env.PROFILE_DIR || '/data/chromium-profile';
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/data/screenshots';
+const SCREENSHOTS_ENABLED = process.env.SCREENSHOTS_ENABLED !== 'false';
 const HEARTBEAT_FILE = process.env.HEARTBEAT_FILE || '/data/heartbeat';
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_SECONDS || 30) * 1000;
 const SCREENSHOT_INTERVAL_MS = Number(process.env.SCREENSHOT_INTERVAL_SECONDS || 300) * 1000;
@@ -162,8 +172,35 @@ async function resolveSyncConflictIfPresent(page) {
 
   const icon = SYNC_CONFLICT_DEFAULT === 'remote' ? 'file_download' : 'file_upload';
   log(`WARN: sync conflict dialog appeared - auto-resolving as "keep ${SYNC_CONFLICT_DEFAULT}"`);
-  await dialog.locator(`button:has(mat-icon:has-text("${icon}"))`).click();
+  try {
+    // Short timeout, not Playwright's 30s default: while local ops are
+    // actively accumulating, SP can tear down and recreate this dialog
+    // every few seconds. A slow click risks racing a stale/detached node
+    // against the next poll - fail fast instead and let the next tick
+    // (scheduled only after this one finishes, see main()) retry clean.
+    await dialog.locator(`button:has(mat-icon:has-text("${icon}"))`).click({ timeout: 3000 });
+  } catch (e) {
+    log('WARN: conflict dialog click did not land (likely replaced mid-click) - will retry', e.message);
+    return false;
+  }
   await page.waitForTimeout(500);
+
+  // When SP can't quantify either side's change count (e.g. this device has
+  // no record of a previous sync), choosing Keep remote/local above opens a
+  // SECOND, separate confirmation dialog (<dialog-confirm>, not another
+  // <dialog-sync-conflict>) re-asking "are you sure?" before actually
+  // applying it. Confirm it too - it's re-confirming the same choice already
+  // made above, not a new decision.
+  const confirmDialog = page.locator('dialog-confirm');
+  try {
+    if (await confirmDialog.count()) {
+      log('WARN: follow-up overwrite-confirmation dialog appeared - confirming');
+      await confirmDialog.locator('button[e2e="confirmBtn"]').click({ timeout: 3000 });
+    }
+  } catch (e) {
+    log('WARN: overwrite-confirmation click did not land - will retry', e.message);
+    return false;
+  }
   return true;
 }
 
@@ -197,27 +234,28 @@ async function ensureWebdavConfigured(page) {
     return;
   }
 
-  if (!WEBDAV_URL || !WEBDAV_USER || !WEBDAV_PASSWORD) {
-    throw new Error('sync not configured and WEBDAV_URL/WEBDAV_USER/WEBDAV_PASSWORD are not fully set');
+  if (!NEXTCLOUD_URL || !NEXTCLOUD_USER || !NEXTCLOUD_APP_PASSWORD) {
+    throw new Error('sync not configured and NEXTCLOUD_URL/NEXTCLOUD_USER/NEXTCLOUD_APP_PASSWORD are not fully set');
   }
 
-  log('ACT webdav: configuring WebDAV sync provider');
+  log('ACT webdav: configuring Nextcloud sync provider');
   await setupBtn.click();
   await page.waitForTimeout(800);
 
   await page.getByRole('combobox', { name: /Sync provider/i }).click();
   await page.waitForTimeout(500);
-  // The option label is "WebDAV (not recommended / no support)" per SP's own
-  // warning copy - substring match so a copy tweak doesn't break this.
-  await page.locator('mat-option', { hasText: 'WebDAV' }).click();
+  await page.locator('mat-option', { hasText: 'Nextcloud' }).click();
   await page.waitForTimeout(500);
 
-  // These .e2e-* classes are SP's own stable test hooks for this form -
-  // preferred over the auto-generated formly_<n>_input_* element ids, which
-  // are not stable across reloads/sessions.
-  await page.locator('.e2e-baseUrl input').fill(WEBDAV_URL);
-  await page.locator('.e2e-userName input').fill(WEBDAV_USER);
-  await page.locator('.e2e-password input').fill(WEBDAV_PASSWORD);
+  // This form has no stable e2e-* classes (unlike the generic WebDAV form) -
+  // its formly_<n>_input_* element ids aren't stable across sessions either,
+  // so match on the real <label> text instead.
+  await page.getByLabel('Nextcloud Server URL', { exact: false }).fill(NEXTCLOUD_URL);
+  await page.getByLabel('Username', { exact: false }).fill(NEXTCLOUD_USER);
+  await page.getByLabel('App Password', { exact: false }).fill(NEXTCLOUD_APP_PASSWORD);
+  if (NEXTCLOUD_SYNC_FOLDER_PATH) {
+    await page.getByLabel('Sync Folder Path', { exact: false }).fill(NEXTCLOUD_SYNC_FOLDER_PATH);
+  }
 
   await page.locator('button', { hasText: 'Save & Enable Sync' }).click();
   await page.waitForTimeout(1200);
@@ -254,8 +292,25 @@ async function runSetup(page) {
   log('setup complete');
 }
 
+function clearStaleChromiumLocks() {
+  // A container restart (crash, `docker restart`, autoheal) kills Chromium
+  // ungracefully, leaving its singleton-lock files behind in the persistent
+  // profile volume. Chromium then refuses to start against that profile,
+  // thinking another live process still owns it. Since this container is
+  // always the sole owner of PROFILE_DIR, any lock found here at startup is
+  // guaranteed stale - safe to clear unconditionally.
+  for (const f of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try {
+      fs.unlinkSync(path.join(PROFILE_DIR, f));
+    } catch (e) {
+      // ENOENT is the expected case (no stale lock) - ignore.
+    }
+  }
+}
+
 async function main() {
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
+  clearStaleChromiumLocks();
   const context = await chromium.launchPersistentContext(PROFILE_DIR, {
     headless: HEADLESS,
     args: ['--no-sandbox'],
@@ -269,10 +324,32 @@ async function main() {
 
   writeHeartbeat();
   const heartbeatTimer = setInterval(writeHeartbeat, HEARTBEAT_INTERVAL_MS);
-  const screenshotTimer = setInterval(() => takeScreenshot(page), SCREENSHOT_INTERVAL_MS);
-  const conflictTimer = setInterval(() => {
-    resolveSyncConflictIfPresent(page).catch((e) => log('WARN: conflict watch failed', e.message));
-  }, CONFLICT_WATCH_INTERVAL_MS);
+  const screenshotTimer = SCREENSHOTS_ENABLED
+    ? setInterval(() => takeScreenshot(page), SCREENSHOT_INTERVAL_MS)
+    : null;
+  if (!SCREENSHOTS_ENABLED) log('screenshots disabled (SCREENSHOTS_ENABLED=false)');
+
+  // Self-scheduling rather than setInterval: setInterval fires on a fixed
+  // clock regardless of whether the previous check finished, so if a click
+  // is slow (or the dialog is being rapidly torn down/recreated), multiple
+  // overlapping checks end up racing Playwright actions on the same page at
+  // once - which is exactly the kind of thing that can land a click on the
+  // wrong element while the DOM shifts underneath it. Only queue the next
+  // check once the current one has fully resolved.
+  let conflictWatchStopped = false;
+  let conflictWatchTimer = null;
+  async function conflictWatchLoop() {
+    if (conflictWatchStopped) return;
+    try {
+      await resolveSyncConflictIfPresent(page);
+    } catch (e) {
+      log('WARN: conflict watch failed', e.message);
+    }
+    if (!conflictWatchStopped) {
+      conflictWatchTimer = setTimeout(conflictWatchLoop, CONFLICT_WATCH_INTERVAL_MS);
+    }
+  }
+  conflictWatchTimer = setTimeout(conflictWatchLoop, CONFLICT_WATCH_INTERVAL_MS);
 
   let shuttingDown = false;
   const shutdown = async (signal) => {
@@ -281,7 +358,8 @@ async function main() {
     log(`received ${signal}, shutting down`);
     clearInterval(heartbeatTimer);
     clearInterval(screenshotTimer);
-    clearInterval(conflictTimer);
+    conflictWatchStopped = true;
+    clearTimeout(conflictWatchTimer);
     await context.close().catch(() => {});
     process.exit(0);
   };

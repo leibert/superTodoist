@@ -15,17 +15,19 @@ services:
     environment:
       SP_URL: http://sp-web:80/
       TODOIST_API_TOKEN: ${TODOIST_API_TOKEN}
-      WEBDAV_URL: ${WEBDAV_URL}
-      WEBDAV_USER: ${WEBDAV_USER}
-      WEBDAV_PASSWORD: ${WEBDAV_PASSWORD}
+      NEXTCLOUD_URL: ${NEXTCLOUD_URL}
+      NEXTCLOUD_USER: ${NEXTCLOUD_USER}
+      NEXTCLOUD_APP_PASSWORD: ${NEXTCLOUD_APP_PASSWORD}
+      NEXTCLOUD_SYNC_FOLDER_PATH: ${NEXTCLOUD_SYNC_FOLDER_PATH:-}
       SYNC_CONFLICT_DEFAULT: ${SYNC_CONFLICT_DEFAULT:-local}
       PLUGIN_ZIP_PATH: /data/todoist-sync-plugin.zip
       PROFILE_DIR: /data/chromium-profile
       SCREENSHOT_DIR: /data/screenshots
+      SCREENSHOTS_ENABLED: ${SCREENSHOTS_ENABLED:-true}
       HEARTBEAT_FILE: /data/heartbeat
     volumes:
       - sp-bridge-profile:/data/chromium-profile
-      - sp-bridge-screenshots:/data/screenshots
+      - ./screenshots:/data/screenshots
       - ./todoist-sync-plugin.zip:/data/todoist-sync-plugin.zip:ro
     labels:
       - "autoheal=true"
@@ -51,4 +53,3 @@ networks:
 
 volumes:
   sp-bridge-profile:
-  sp-bridge-screenshots:
