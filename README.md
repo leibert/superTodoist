@@ -1,11 +1,11 @@
 # superTodoist
 
-A Super Productivity plugin (`todoist-sync-plugin`) that bidirectionally syncs tasks with Todoist. There are two ways to use it:
+A Super Productivity plugin (`todoist-sync-plugin`) that syncs tasks bidirectionally with Todoist. Two ways to run it:
 
-- **[Standalone](#option-a--standalone-plugin-desktop-or-web)** — install it into a Super Productivity you already run (desktop app or a web build), the same as any other SP plugin. Simplest option, but sync only happens while that SP instance is open.
-- **[Docker, 24/7](#option-b--run-it-24-7-in-docker)** — a headless deployment that runs SP itself inside Docker, driven by a Playwright/Chromium bridge, so syncing keeps happening even with no desktop open. More moving parts, but it's always on.
+- **[Standalone](#option-a--standalone-plugin-desktop-or-web)** — install into an SP instance you already run (desktop or web), like any other plugin. Simplest option; sync only happens while that instance is open.
+- **[Docker, 24/7](#option-b--run-it-24-7-in-docker)** — runs SP itself inside Docker, driven by a Playwright/Chromium bridge, so sync keeps running with nothing open on your desktop.
 
-Both use the exact same plugin — the Docker option is purely a way to run a full, always-on Super Productivity instance with the plugin already installed and configured, for people who don't already keep SP running somewhere.
+Both use the same plugin. Docker just gives you an always-on SP instance with it pre-installed, for when you don't already keep SP running somewhere.
 
 ## Contents
 
@@ -20,7 +20,7 @@ Both use the exact same plugin — the Docker option is purely a way to run a fu
 ## Prerequisites
 
 - **Option A:** Super Productivity `14.0.0+` (desktop app or a web build) and a Todoist account.
-- **Option B:** Docker and the Docker Compose plugin (`docker compose`, not the standalone `docker-compose`), plus a Todoist account. A Nextcloud server is only required if you want SP's own data (not the Todoist sync) to sync across devices — see step 1 below.
+- **Option B:** Docker and the Docker Compose plugin plus a Todoist account. A Nextcloud or other WebDAV server used to sync to your local instance
 
 ## Layout
 
@@ -38,50 +38,55 @@ docker-compose.debug.yml Docker-only override: headed browser + noVNC, for visua
 
 ## Option A — standalone plugin (desktop or web)
 
-If you already run Super Productivity — the desktop app or a web build (self-hosted or `app.super-productivity.com`) — you can install the plugin directly, no Docker involved:
-
 1. In SP, go to **Settings → Plugins**.
 2. Under **Install Plugin**, click **Choose Plugin File** and select `todoist-sync-plugin.zip` from this repo (rebuild it first if you've edited `plugin.js`: `cd todoist-sync-plugin && zip -j ../todoist-sync-plugin.zip manifest.json plugin.js`).
 3. Find the **Todoist Sync** card in the plugin list and turn its toggle on.
 4. Click the gear icon on that card, paste your Todoist API token (Todoist → Settings → Integrations → Developer), optionally adjust the poll interval, and click **Save**.
 
-That's it — sync starts immediately (`onReady` checks for a token and starts polling). It runs for as long as that SP instance/tab stays open; closing it just pauses syncing until you reopen it. Requires SP `14.0.0+` (see `manifest.json`).
-
-This path doesn't touch Nextcloud/WebDAV at all — if you already have your own SP sync set up (or don't use one), that's entirely independent of this plugin.
+Sync starts immediately (`onReady` checks for a token and begins polling) and continues as long as that SP instance/tab is open. Requires SP `14.0.0+` (see `manifest.json`).
 
 ## Option B — run it 24/7 in Docker
 
-This runs a full self-hosted Super Productivity web build inside Docker with the plugin pre-installed and configured, driven headlessly by Playwright, so it keeps syncing without you keeping a browser tab open anywhere. Setup:
+Runs a full self-hosted SP web build inside Docker, plugin pre-installed and configured, driven headlessly by Playwright — so sync keeps running without a browser tab open anywhere. Configures either of SP's two WebDAV-based sync providers (Nextcloud or generic WebDAV — see `SYNC_PROVIDER` below); either way, your server must send CORS headers (see [CORS requirements](#cors-requirements)).
+
+Setup:
 
 1. `cp .env.example .env` and fill in:
    - `TODOIST_API_TOKEN` — Todoist → Settings → Integrations → Developer
-   - `NEXTCLOUD_URL` / `NEXTCLOUD_USER` / `NEXTCLOUD_APP_PASSWORD` / `NEXTCLOUD_SYNC_FOLDER_PATH` — for Super Productivity's own data sync (separate from Todoist). `NEXTCLOUD_URL` is the bare server root (e.g. `https://cloud.example.com`), **not** the `/remote.php/dav/files/...` path — SP builds that itself from the URL + username. The password must be a Nextcloud **app password** (Nextcloud → Settings → Security → App passwords), not your account login password.
-   - `SYNC_CONFLICT_DEFAULT` — `local` or `remote`; which side wins if SP's own sync-conflict dialog appears with nobody present to click it (see Troubleshooting below for why this matters on a fresh profile).
-2. **Your Nextcloud server must send CORS headers**, or every sync attempt fails exactly as it would in a normal browser tab — see [CORS requirements](#cors-requirements) below.
-3. Build and start:
+   - `SYNC_PROVIDER` — `nextcloud` (default) or `webdav`, for Super Productivity's own data sync (separate from Todoist). Fill in only the matching block below it:
+     - `nextcloud`: `NEXTCLOUD_URL` / `NEXTCLOUD_USER` / `NEXTCLOUD_APP_PASSWORD` / `NEXTCLOUD_SYNC_FOLDER_PATH`. `NEXTCLOUD_URL` is the bare server root (e.g. `https://cloud.example.com`), **not** the `/remote.php/dav/files/...` path — SP builds that itself from the URL + username. The password must be a Nextcloud **app password** (Nextcloud → Settings → Security → App passwords), not your account login password.
+     - `webdav`: `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASSWORD` / `WEBDAV_SYNC_FOLDER_PATH`. Unlike Nextcloud, SP does **not** build the DAV path for you — `WEBDAV_URL` must be the full base URL to sync against (e.g. `https://your-server/remote.php/dav/files/yourUserName/`). SP's own UI marks this provider "experimental and provided as-is, without support"; prefer `nextcloud` when talking to a Nextcloud server.
+   - `SYNC_CONFLICT_DEFAULT` — `local` or `remote`; how to resolve conflicts with SuperProductivity syncing. This should generally be remote.
+2. Build and start:
    ```
    docker compose up -d --build
    ```
 
-On first boot, `sp-bridge` installs the plugin from the mounted `todoist-sync-plugin.zip`, enables it, sets the Todoist token, and configures Nextcloud sync — all idempotently, so restarts just verify and skip. Watch it happen:
+On first boot, `sp-bridge` installs the plugin from the mounted `todoist-sync-plugin.zip`, enables it, sets the Todoist token, and configures sync per `SYNC_PROVIDER`.
+
+To monitor
 ```
 docker compose logs -f sp-bridge
 ```
-Look for `ACT install` / `ACT enable` / `ACT token` / `ACT webdav`, then `setup complete` and `entering steady state`. On a later restart these should read `SKIP ...` instead.
+Look for `ACT install` / `ACT enable` / `ACT token` / `ACT sync`, then `setup complete` and `entering steady state`. On a later restart these should read `SKIP ...` instead.
 
 ## CORS requirements
 
-This applies whenever SP runs as a **browser-based** instance with Nextcloud sync configured — always true for Option B, and also true for Option A if your "standalone" SP is a self-hosted web build rather than the desktop app. (The desktop app isn't a browser, so it isn't subject to this at all.)
+Applies whenever SP runs as a **browser-based** instance with Nextcloud or WebDAV sync configured — always true for Option B, and true for Option A if your standalone SP is a self-hosted web build rather than the desktop app.
 
-**Why:** SP's Nextcloud sync runs as `fetch()` calls made *from the browser tab SP is running in*, to a *different origin* (your Nextcloud domain). Browsers block cross-origin requests by default unless the target server explicitly says otherwise via CORS response headers — this is true regardless of how correct your username/password/URL are, and it's not something SP itself can work around client-side. Nextcloud has no built-in CORS support for WebDAV (it's an open feature request upstream, not a `config.php` setting), so if Nextcloud sits behind a reverse proxy, the proxy has to add these headers itself.
+**Why:** SP's Nextcloud and generic-WebDAV providers are both `fetch()` calls from the browser tab to a different origin (your server's domain) — same underlying transport, just different config forms. Browsers block cross-origin requests unless the server sends CORS headers — correct credentials don't matter, and SP can't work around it client-side. Nextcloud has no built-in CORS support for WebDAV (an open upstream feature request, not a `config.php` setting), so a reverse proxy in front of it has to add the headers itself; most other WebDAV servers are the same.
 
-**What any reverse proxy needs to do**, regardless of software:
-1. Answer the CORS **preflight** (an `OPTIONS` request the browser sends before the real one) with `204` and the headers below — without forwarding it to Nextcloud, since Nextcloud requires auth that the preflight never carries.
-2. Add the **same headers to the real request's response** too (the actual `GET`/`PUT`/`PROPFIND`/etc.), not just the preflight.
-3. Set `Access-Control-Allow-Origin` to the exact origin the browser is actually loading SP from — for Option B that's `http://sp-web` (the Docker Compose service name, since that's literally the URL `sp-bridge`'s browser navigates to internally — nothing to do with your public Nextcloud domain); for a self-hosted web build under Option A, use that build's real URL instead.
-4. Allow the WebDAV-specific methods and headers Nextcloud's protocol actually uses (below), not just the plain HTTP basics.
+**What the reverse proxy needs to do**, regardless of software:
+1. Answer the CORS **preflight** (`OPTIONS`) with `204` and the headers below, without forwarding it to the server — the preflight carries no auth, and Nextcloud/WebDAV requires it.
+2. Add the same headers to the real request's response too, not just the preflight.
+3. Set `Access-Control-Allow-Origin` to the exact origin SP is loaded from — for Option B that's `http://sp-web` (the Docker Compose service name `sp-bridge`'s browser navigates to internally, unrelated to your public server domain); for Option A, use the web build's real URL.
+4. Allow the WebDAV-specific methods and headers below, not just plain HTTP basics.
 
-**Concrete example for Nginx Proxy Manager** (paste into the `Advanced` tab's custom-config box for the Nextcloud proxy host):
+The four requirements above apply to any reverse proxy — only the directive syntax differs. Configs for the common ones follow; only Nginx Proxy Manager has been verified end-to-end here, so treat the others as a starting point.
+
+#### Nginx Proxy Manager
+
+Paste into the proxy host's `Advanced` tab:
 
 ```nginx
 more_set_headers 'Access-Control-Allow-Origin: http://sp-web';
@@ -94,16 +99,96 @@ if ($request_method = OPTIONS) {
 }
 ```
 
-Two nginx-specific gotchas baked into that snippet, both found the hard way:
+Two nginx-specific gotchas in that snippet:
 
-- **Use `more_set_headers`, not `add_header`.** NPM's default proxy config already sets one `add_header` (`X-Served-By`) inside the proxied location, and nginx's rule is that a location's own `add_header` discards *all* inherited `add_header`s from the parent `server` block — silently stripping any CORS headers added that way, even though it looks fine on the preflight response (which bypasses that location entirely via the `if` block above). `more_set_headers` (from the `headers-more` module, bundled in OpenResty/NPM by default) isn't subject to that inheritance rule.
-- **"Occasional" CORS failures, specifically on uploads.** If GETs/PROPFINDs work fine but sync *uploads* intermittently fail with `Request header field <x> is not allowed by Access-Control-Allow-Headers`, it's because SP's service worker adds a request header (e.g. `cache-control`) that isn't in your allow-list yet — this isn't in SP's own sync code, so it's not obvious from reading it. The list above already covers the ones seen so far; if a new one shows up, add it the same way.
+- **Use `more_set_headers`, not `add_header`.** NPM's default proxy config already sets an `add_header` (`X-Served-By`) inside the proxied location, and nginx discards *all* inherited `add_header`s from the parent block once a location sets its own — silently stripping CORS headers, though the preflight still looks fine since it bypasses that location entirely. `more_set_headers` (from `headers-more`, bundled in OpenResty/NPM) isn't subject to that rule.
+- **Uploads failing intermittently.** If GETs/PROPFINDs work but uploads fail with `Request header field <x> is not allowed by Access-Control-Allow-Headers`, it's because SP's service worker adds a header (e.g. `cache-control`) not on your allow-list. The list above covers the ones seen so far; add new ones the same way.
 
-If you're using a different reverse proxy (Apache, Traefik, Caddy), the four requirements above still apply — only the exact directive syntax differs, and that hasn't been verified here since this deployment only uses nginx/NPM.
+#### Plain Nginx
+
+Same idea, in a `server`/`location` block you control directly — `add_header` is fine here since there's no NPM-injected header in the same location to conflict with:
+
+```nginx
+location / {
+    add_header Access-Control-Allow-Origin "http://sp-web" always;
+    add_header Access-Control-Allow-Methods "OPTIONS, GET, HEAD, DELETE, PROPFIND, PUT, PROPPATCH, COPY, MOVE, REPORT, LOCK, UNLOCK" always;
+    add_header Access-Control-Allow-Headers "authorization, depth, content-type, if, destination, overwrite, lock-token, cache-control, pragma, if-match, if-none-match, if-modified-since" always;
+    add_header Access-Control-Expose-Headers "ETag, Content-Length, Content-Type, Date, Last-Modified" always;
+
+    if ($request_method = OPTIONS) {
+        return 204;
+    }
+
+    proxy_pass http://nextcloud;
+}
+```
+
+The `always` flag matters — without it, `add_header` is dropped from non-2xx/3xx responses, which includes the `401` Nextcloud/WebDAV can return on some paths.
+
+#### Traefik
+
+Traefik's `headers` middleware answers the preflight itself (without forwarding it to the backend) once CORS options are set on it — but only if it runs *before* any auth-related middleware in the chain, since an unauthenticated OPTIONS request would otherwise get rejected there first. Docker-provider labels:
+
+```yaml
+labels:
+  - "traefik.http.middlewares.nextcloud-cors.headers.accessControlAllowOriginList=http://sp-web"
+  - "traefik.http.middlewares.nextcloud-cors.headers.accessControlAllowMethods=OPTIONS,GET,HEAD,DELETE,PROPFIND,PUT,PROPPATCH,COPY,MOVE,REPORT,LOCK,UNLOCK"
+  - "traefik.http.middlewares.nextcloud-cors.headers.accessControlAllowHeaders=authorization,depth,content-type,if,destination,overwrite,lock-token,cache-control,pragma,if-match,if-none-match,if-modified-since"
+  - "traefik.http.middlewares.nextcloud-cors.headers.accessControlExposeHeaders=ETag,Content-Length,Content-Type,Date,Last-Modified"
+  - "traefik.http.middlewares.nextcloud-cors.headers.accessControlMaxAge=86400"
+  - "traefik.http.middlewares.nextcloud-cors.headers.addVaryHeader=true"
+  - "traefik.http.routers.nextcloud.middlewares=nextcloud-cors"
+```
+
+If your router chains other middlewares (auth, rate-limiting), put `nextcloud-cors` first in that comma-separated list.
+
+#### Caddy
+
+```caddyfile
+cloud.example.com {
+    @cors_preflight {
+        method OPTIONS
+    }
+    handle @cors_preflight {
+        header Access-Control-Allow-Origin "http://sp-web"
+        header Access-Control-Allow-Methods "OPTIONS, GET, HEAD, DELETE, PROPFIND, PUT, PROPPATCH, COPY, MOVE, REPORT, LOCK, UNLOCK"
+        header Access-Control-Allow-Headers "authorization, depth, content-type, if, destination, overwrite, lock-token, cache-control, pragma, if-match, if-none-match, if-modified-since"
+        respond 204
+    }
+    header {
+        Access-Control-Allow-Origin "http://sp-web"
+        Access-Control-Expose-Headers "ETag, Content-Length, Content-Type, Date, Last-Modified"
+    }
+    reverse_proxy nextcloud:80
+}
+```
+
+The `handle @cors_preflight` block short-circuits before `reverse_proxy`, same reasoning as the nginx `if ($request_method = OPTIONS)` branch — the preflight never reaches the backend.
+
+#### Apache (mod_headers + mod_rewrite)
+
+Needs both modules enabled first (`a2enmod headers rewrite`), then inside the `VirtualHost`/`Location` fronting Nextcloud/WebDAV:
+
+```apache
+<IfModule mod_headers.c>
+    Header always set Access-Control-Allow-Origin "http://sp-web"
+    Header always set Access-Control-Allow-Methods "OPTIONS, GET, HEAD, DELETE, PROPFIND, PUT, PROPPATCH, COPY, MOVE, REPORT, LOCK, UNLOCK"
+    Header always set Access-Control-Allow-Headers "authorization, depth, content-type, if, destination, overwrite, lock-token, cache-control, pragma, if-match, if-none-match, if-modified-since"
+    Header always set Access-Control-Expose-Headers "ETag, Content-Length, Content-Type, Date, Last-Modified"
+</IfModule>
+
+RewriteEngine On
+RewriteCond %{REQUEST_METHOD} OPTIONS
+RewriteRule ^ - [R=204,L]
+```
+
+`Header always set` matters here for the same reason as nginx's `always` flag — without it, Apache drops the headers from non-2xx/3xx responses, including the `401`s Nextcloud/WebDAV can return.
+
+Across all of the above: if uploads fail intermittently while GETs/PROPFINDs work, the error is usually `Request header field <x> is not allowed by Access-Control-Allow-Headers` — SP's service worker is adding a header (e.g. `cache-control`) not on your allow-list. The lists above cover the ones seen so far; add new ones the same way on whichever proxy you're using.
 
 ### Viewing the container live
 
-By default `sp-bridge` runs fully headless — logs and rotating screenshots (bind-mounted to `./screenshots`) are the only window into it. To actually *watch* the browser instead:
+By default `sp-bridge` runs headless — logs and rotating screenshots (bind-mounted to `./screenshots`) are the only visibility into it. To watch the browser instead:
 
 ```
 docker compose down
@@ -123,7 +208,7 @@ docker compose down
 docker compose up -d
 ```
 
-(Recreating the container this way is safe — SP's own data lives in the `sp-bridge-profile` volume, not in the container, so switching modes doesn't lose anything.)
+(Safe to recreate — SP's data lives in the `sp-bridge-profile` volume, not the container.)
 
 ### Checking status
 
@@ -135,7 +220,8 @@ ls ./screenshots                                     # rotating shot-*.png files
 
 Set `SCREENSHOTS_ENABLED=false` in `.env` if you don't need them and want to save the disk space.
 
-Real end-to-end check: add a task in Todoist, wait one poll cycle (2 minutes by default), then:
+To debug task sync:
+Add a task in Todoist, wait one poll cycle (2 minutes by default), then:
 ```
 docker compose logs sp-bridge | grep -i todoist-sync
 ```
@@ -143,7 +229,7 @@ Look for a `decision: created SP task` line.
 
 ### Resetting local state
 
-SP's entire local dataset (plugin install/config, tasks, sync state) lives in the `sp-bridge-profile` Docker volume, not in the container image. To force a genuinely fresh run of the bootstrap script (re-triggers onboarding, plugin install, token setup, Nextcloud setup from scratch):
+SP's entire local dataset (plugin install/config, tasks, sync state) lives in the `sp-bridge-profile` volume, not the image. To force a fresh run of the bootstrap script (re-triggers onboarding, plugin install, token setup, sync setup):
 
 ```
 docker compose down
@@ -151,28 +237,26 @@ docker volume rm supertodoist_sp-bridge-profile
 docker compose up -d --build
 ```
 
-A brand-new profile seeds a few default demo tasks locally before Nextcloud sync gets configured, so if your Nextcloud folder already has real synced data, expect the sync-conflict dialog to appear once — `SYNC_CONFLICT_DEFAULT` decides which side wins automatically.
+A fresh profile seeds a few default demo tasks before sync is configured, so if your Nextcloud/WebDAV sync folder already has real data, expect the sync-conflict dialog once — `SYNC_CONFLICT_DEFAULT` decides which side wins.
 
-## How the sync intervals work
+## Sync intervals:
 
-- **SP → Todoist, created/edited directly in this SP instance**: immediate, event-driven via the plugin's hooks.
-- **SP → Todoist, arriving via Nextcloud sync from another device**: NOT event-driven — SP's Nextcloud sync applies incoming changes directly to its data store rather than dispatching the same actions the plugin's hooks listen for, so hooks never fire for them. Caught instead by a reconciliation pass that runs every Todoist poll cycle (below) and pushes any local task with no Todoist mapping yet.
-- **Todoist → SP** (picking up changes made on Todoist's side, plus new projects/labels, plus the reconciliation pass above): polled every 2 minutes by default. Configurable via the plugin's own "Todoist Sync — Settings" dialog (gear icon on its card under Settings → Plugins → Poll interval) — there's no env var for this, since it's stored in SP's own plugin settings.
-- **SP ↔ Nextcloud** (SP's own data sync, separate from Todoist): pushes local changes out promptly; pulls on roughly a 60-second interval (confirmed by observation, not a documented guarantee).
+- **SP → Todoist, edited directly in this SP instance**: immediate, event-driven via the plugin's hooks.
+- **SP → Todoist, arriving via SP's own Nextcloud/WebDAV sync from another device**: not event-driven — that sync writes directly to SP's data store instead of dispatching the actions the hooks listen for. Caught by a reconciliation pass, run every Todoist poll cycle, that pushes any local task with no Todoist mapping yet.
+- **Todoist → SP** (changes made on Todoist's side, new projects/labels, and the reconciliation pass above): polled every 2 minutes by default. Configurable in the plugin's own settings dialog (gear icon on its card, Settings → Plugins) — no env var, since it's stored in SP's plugin settings.
+- **SP ↔ Nextcloud/WebDAV** (SP's own data sync, separate from Todoist): pushes local changes promptly; pulls roughly every 60 seconds (observed, not documented).
 
 ## Troubleshooting
 
-**CORS errors of any kind (setup fails, or sync uploads intermittently fail).** See the dedicated [CORS requirements](#cors-requirements) section above — that's a setup prerequisite, not just a failure mode, so it covers this in full rather than repeating it here.
+**CORS errors (setup fails, or sync uploads fail intermittently).** See [CORS requirements](#cors-requirements) above.
 
-**Sync-conflict dialog appears unexpectedly.** Normal on a fresh profile pointed at a Nextcloud folder that already has data — see "Resetting local state" above.
+**Sync-conflict dialog appears unexpectedly.** Normal on a fresh profile pointed at a sync folder that already has data — see "Resetting local state" above.
 
 ### Docker-specific
 
-**`Temporary failure resolving '...'` during `docker compose build`.** A Docker/BuildKit-level DNS problem on the host, not the Dockerfile. Try a full daemon restart (`sudo systemctl restart docker`) and rebuild.
+**Build hangs on `apt-get install` with no output.** Usually a debconf package (e.g. `tzdata`) prompting interactively with no terminal attached. `bridge/Dockerfile` already sets `DEBIAN_FRONTEND=noninteractive` on its `apt-get` step — keep that prefix if you add packages to that line.
 
-**Build hangs on `apt-get install` with no output.** Usually a debconf package (e.g. `tzdata`) prompting interactively with no terminal attached to answer it. The `bridge/Dockerfile` already sets `DEBIAN_FRONTEND=noninteractive` for its `apt-get` step to avoid this — if you add packages to that `RUN` line later, keep that prefix.
-
-**Edited `plugin.js` but the running container isn't picking it up.** Once installed, the plugin's code is cached inside the browser profile's IndexedDB (in the `sp-bridge-profile` volume) — `bootstrap.js`'s "already installed" check only looks for presence by plugin ID, not whether its code matches the current zip, so a plain restart won't pick up changes. Rebuild the zip (`cd todoist-sync-plugin && zip -j ../todoist-sync-plugin.zip manifest.json plugin.js`), then click **Remove** on the Todoist Sync card in Settings → Plugins (via the debug/noVNC view), then `docker compose restart sp-bridge` so it re-uploads fresh.
+**Edited `plugin.js` but the running container isn't picking it up.** The plugin's code is cached in the browser profile's IndexedDB (`sp-bridge-profile` volume) once installed — `bootstrap.js`'s install check only looks for the plugin ID, not whether its code matches the current zip, so a restart alone won't pick up changes. Rebuild the zip (`cd todoist-sync-plugin && zip -j ../todoist-sync-plugin.zip manifest.json plugin.js`), click **Remove** on the Todoist Sync card in Settings → Plugins (via the debug/noVNC view), then `docker compose restart sp-bridge` to re-upload.
 
 ## License
 

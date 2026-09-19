@@ -20,6 +20,11 @@ const path = require('path');
 
 const SP_URL = process.env.SP_URL || 'http://sp-web:80/';
 const TODOIST_API_TOKEN = process.env.TODOIST_API_TOKEN || '';
+// Which of SP's sync providers to configure for its own data sync (separate
+// from Todoist). 'nextcloud' (default, back-compat) or 'webdav' (SP's
+// generic WebDAV provider - same underlying transport, but a different
+// config form and no server-specific URL-building/user-id-discovery).
+const SYNC_PROVIDER = (process.env.SYNC_PROVIDER || 'nextcloud').toLowerCase();
 // SP's dedicated "Nextcloud" sync provider - NOT generic WebDAV. Its "Server
 // URL" is the bare site root (e.g. https://cloud.example.com); SP builds the
 // actual /remote.php/dav/files/<user>/ path itself from URL + username. The
@@ -32,6 +37,17 @@ const NEXTCLOUD_APP_PASSWORD = process.env.NEXTCLOUD_APP_PASSWORD || '';
 // this is SP's own "Sync Folder Path" field, separate from the server URL
 // itself. Left unset, SP defaults it to "super-productivity".
 const NEXTCLOUD_SYNC_FOLDER_PATH = process.env.NEXTCLOUD_SYNC_FOLDER_PATH || '';
+// Generic WebDAV provider. Unlike Nextcloud, SP does NOT build the DAV path
+// for you - WEBDAV_URL must be the full base URL SP should PROPFIND/PUT
+// against (e.g. https://your-server/remote.php/dav/files/yourUserName/ for
+// a Nextcloud/ownCloud server used via the generic form, or whatever path
+// your WebDAV host actually serves). SP's own UI labels this provider
+// "experimental and provided as-is, without support" - prefer the Nextcloud
+// provider above when talking to Nextcloud.
+const WEBDAV_URL = process.env.WEBDAV_URL || '';
+const WEBDAV_USER = process.env.WEBDAV_USER || '';
+const WEBDAV_PASSWORD = process.env.WEBDAV_PASSWORD || '';
+const WEBDAV_SYNC_FOLDER_PATH = process.env.WEBDAV_SYNC_FOLDER_PATH || '';
 const PLUGIN_ZIP_PATH = process.env.PLUGIN_ZIP_PATH || '/data/todoist-sync-plugin.zip';
 const PROFILE_DIR = process.env.PROFILE_DIR || '/data/chromium-profile';
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/data/screenshots';
@@ -225,25 +241,12 @@ async function waitForInSyncOrConflict(page, timeoutMs) {
   return result;
 }
 
-async function ensureWebdavConfigured(page) {
-  await gotoSettingsTab(page, 'Sync & Backup');
-
-  const setupBtn = page.locator('button', { hasText: 'Set up sync' });
-  if (!(await setupBtn.count())) {
-    log('SKIP webdav: sync already configured');
-    return;
-  }
-
+async function fillNextcloudForm(page) {
   if (!NEXTCLOUD_URL || !NEXTCLOUD_USER || !NEXTCLOUD_APP_PASSWORD) {
     throw new Error('sync not configured and NEXTCLOUD_URL/NEXTCLOUD_USER/NEXTCLOUD_APP_PASSWORD are not fully set');
   }
 
-  log('ACT webdav: configuring Nextcloud sync provider');
-  await setupBtn.click();
-  await page.waitForTimeout(800);
-
-  await page.getByRole('combobox', { name: /Sync provider/i }).click();
-  await page.waitForTimeout(500);
+  log('ACT sync: configuring Nextcloud sync provider');
   await page.locator('mat-option', { hasText: 'Nextcloud' }).click();
   await page.waitForTimeout(500);
 
@@ -256,13 +259,59 @@ async function ensureWebdavConfigured(page) {
   if (NEXTCLOUD_SYNC_FOLDER_PATH) {
     await page.getByLabel('Sync Folder Path', { exact: false }).fill(NEXTCLOUD_SYNC_FOLDER_PATH);
   }
+}
+
+async function fillWebdavForm(page) {
+  if (!WEBDAV_URL || !WEBDAV_USER || !WEBDAV_PASSWORD) {
+    throw new Error('sync not configured and WEBDAV_URL/WEBDAV_USER/WEBDAV_PASSWORD are not fully set');
+  }
+
+  log('ACT sync: configuring generic WebDAV sync provider');
+  // mat-option text is "WebDAV (not recommended / no support)" - hasText
+  // does a substring match, and no other option's label contains "WebDAV".
+  await page.locator('mat-option', { hasText: 'WebDAV' }).click();
+  await page.waitForTimeout(500);
+
+  // Unlike the Nextcloud form, generic WebDAV's fields carry stable e2e-*
+  // classes (createWebdavFormFields() in SP's sync-form.const.ts) - use
+  // those instead of label text.
+  await page.locator('.e2e-baseUrl input').fill(WEBDAV_URL);
+  await page.locator('.e2e-userName input').fill(WEBDAV_USER);
+  await page.locator('.e2e-password input').fill(WEBDAV_PASSWORD);
+  if (WEBDAV_SYNC_FOLDER_PATH) {
+    await page.locator('.e2e-syncFolderPath input').fill(WEBDAV_SYNC_FOLDER_PATH);
+  }
+}
+
+async function ensureSyncConfigured(page) {
+  await gotoSettingsTab(page, 'Sync & Backup');
+
+  const setupBtn = page.locator('button', { hasText: 'Set up sync' });
+  if (!(await setupBtn.count())) {
+    log('SKIP sync: sync already configured');
+    return;
+  }
+
+  await setupBtn.click();
+  await page.waitForTimeout(800);
+
+  await page.getByRole('combobox', { name: /Sync provider/i }).click();
+  await page.waitForTimeout(500);
+
+  if (SYNC_PROVIDER === 'webdav') {
+    await fillWebdavForm(page);
+  } else if (SYNC_PROVIDER === 'nextcloud') {
+    await fillNextcloudForm(page);
+  } else {
+    throw new Error(`unknown SYNC_PROVIDER "${SYNC_PROVIDER}" - expected "nextcloud" or "webdav"`);
+  }
 
   await page.locator('button', { hasText: 'Save & Enable Sync' }).click();
   await page.waitForTimeout(1200);
 
   // "Encrypt before first upload?" prompt - always declined here since no
   // encryption-password env var is wired up (credentials only ever arrive
-  // via TODOIST_API_TOKEN/WEBDAV_* as already agreed).
+  // via TODOIST_API_TOKEN/NEXTCLOUD_*/WEBDAV_* as already agreed).
   const skipBtn = page.locator('button', { hasText: 'Skip' });
   if (await skipBtn.count()) {
     await skipBtn.click();
@@ -274,9 +323,9 @@ async function ensureWebdavConfigured(page) {
     result = await waitForInSyncOrConflict(page, 20000);
   }
   if (result !== 'in-sync') {
-    throw new Error('WebDAV sync did not reach "In sync" state after initial setup');
+    throw new Error(`${SYNC_PROVIDER} sync did not reach "In sync" state after initial setup`);
   }
-  log('WebDAV sync confirmed in-sync');
+  log(`${SYNC_PROVIDER} sync confirmed in-sync`);
 }
 
 async function runSetup(page) {
@@ -286,7 +335,7 @@ async function runSetup(page) {
 
   const card = await ensurePluginInstalledAndEnabled(page);
   await ensureTokenConfigured(page, card);
-  await ensureWebdavConfigured(page);
+  await ensureSyncConfigured(page);
 
   await page.goto(SP_URL, { waitUntil: 'networkidle', timeout: 60000 });
   log('setup complete');
