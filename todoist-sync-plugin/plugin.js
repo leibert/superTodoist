@@ -88,6 +88,29 @@ async function todoistRequest(method, path, body) {
   return PluginAPI.request(`${TODOIST_API_BASE}${path}`, options);
 }
 
+/** Todoist's v1 list endpoints (GET /tasks, /projects, /labels, /sections)
+ * page results via a `next_cursor` field once an account has enough items -
+ * a plain GET silently truncates to the first page (defaults to 50). Every
+ * caller here that needs "all my tasks/projects/labels" - especially
+ * duplicate-detection, which must see an existing item regardless of which
+ * page it's on to avoid recreating it - has to follow the cursor to the end
+ * rather than trusting a single page. */
+async function todoistRequestAllPages(path) {
+  const results = [];
+  let cursor = null;
+  do {
+    const sep = path.includes('?') ? '&' : '?';
+    const page = await todoistRequest(
+      'GET',
+      cursor ? `${path}${sep}cursor=${encodeURIComponent(cursor)}` : path,
+    );
+    const pageResults = page.results || (Array.isArray(page) ? page : []);
+    results.push(...pageResults);
+    cursor = page.next_cursor || null;
+  } while (cursor);
+  return results;
+}
+
 // ---------------------------------------------------------------------------
 // Field helpers
 // ---------------------------------------------------------------------------
@@ -168,8 +191,7 @@ async function ensureTodoistProjectForSpProject(spProjectId) {
   const existing = map.projects[spProjectId];
   if (existing && existing.todoistId) return existing.todoistId;
 
-  const remote = await todoistRequest('GET', '/projects');
-  const remoteList = remote.results || (Array.isArray(remote) ? remote : []);
+  const remoteList = await todoistRequestAllPages('/projects');
 
   if (spProjectId === INBOX_PROJECT_ID) {
     const inbox = remoteList.find((p) => p.inbox_project);
@@ -215,8 +237,7 @@ async function ensureTodoistLabel(spTagId) {
   const spTag = spTags.find((t) => t.id === spTagId);
   const title = (spTag && spTag.title) || 'tag';
 
-  const remote = await todoistRequest('GET', '/labels');
-  const remoteList = remote.results || (Array.isArray(remote) ? remote : []);
+  const remoteList = await todoistRequestAllPages('/labels');
   const match = remoteList.find((l) => l.name.toLowerCase() === title.toLowerCase());
 
   let entry;
@@ -243,11 +264,9 @@ async function ensureTodoistSection(spProjectId, todoistProjectId, sectionName) 
   const key = sectionName.toLowerCase();
   if (projectEntry.sections[key]) return projectEntry.sections[key].id;
 
-  const remote = await todoistRequest(
-    'GET',
+  const remoteList = await todoistRequestAllPages(
     `/sections?project_id=${encodeURIComponent(todoistProjectId)}`,
   );
-  const remoteList = remote.results || (Array.isArray(remote) ? remote : []);
   const match = remoteList.find((s) => s.name.toLowerCase() === key);
 
   let section;
@@ -436,29 +455,75 @@ async function getSpTaskById(taskId) {
  * window - not all of it: two instances could still both check before either
  * has created, since Todoist's API has no atomic check-and-create. */
 async function findUnmappedTodoistTaskByContent(map, content, { projectId, sectionId, parentId }) {
+  const isUnmappedMatch = (t) => {
+    if (map.todoistTasks[String(t.id)]) return false; // already mapped to some SP task
+    return t.content === content;
+  };
   try {
-    const query = parentId
+    const scopedQuery = parentId
       ? `/tasks?parent_id=${encodeURIComponent(parentId)}`
       : `/tasks?project_id=${encodeURIComponent(projectId)}`;
-    const remote = await todoistRequest('GET', query);
-    const remoteList = remote.results || (Array.isArray(remote) ? remote : []);
-    const match = remoteList.find((t) => {
-      if (map.todoistTasks[String(t.id)]) return false; // already mapped to some SP task
-      if (t.content !== content) return false;
-      if (!parentId && (t.section_id ? String(t.section_id) : null) !== (sectionId || null)) {
-        return false;
-      }
-      return true;
-    });
-    return match ? String(match.id) : null;
+    const scopedList = await todoistRequestAllPages(scopedQuery);
+    const scopedMatch = scopedList.find(
+      (t) =>
+        isUnmappedMatch(t) &&
+        (parentId || (t.section_id ? String(t.section_id) : null) === (sectionId || null)),
+    );
+    if (scopedMatch) return String(scopedMatch.id);
+
+    // A task captured to one project (e.g. Inbox) and later filed into a
+    // different one before its map entry was lost won't show up in the
+    // project-scoped search above - the orphaned Todoist task is still
+    // sitting wherever it was originally created, not wherever the SP task
+    // lives now. Fall back to an account-wide search so a move doesn't
+    // defeat duplicate detection. Only meaningful for top-level tasks -
+    // subtasks are inherently scoped to their (already-resolved) parent.
+    // Section isn't checked here since the whole point is the task may now
+    // be filed somewhere with a different (or no) section than before.
+    if (!parentId) {
+      const allList = await todoistRequestAllPages('/tasks');
+      const anyMatch = allList.find(isUnmappedMatch);
+      if (anyMatch) return String(anyMatch.id);
+    }
+
+    return null;
   } catch (e) {
     console.error('[todoist-sync] failed to check for existing unmapped Todoist task', e);
     return null;
   }
 }
 
-/** Done-state is handled by the complete/delete hooks, not here. */
+/** Single-flight guard, keyed by SP task id: a brand-new task's TASK_CREATE
+ * hook push and a concurrently-running poll's reconcileUnmappedTasks() pass
+ * can both see "not mapped yet" for the same task and both push it - the
+ * hook's push hasn't saved a mapping by the time the poll's getTasks()
+ * snapshot is taken, so there's nothing for the poll to see yet. Unlike the
+ * findUnmappedTodoistTaskByContent() dedup check (which asks Todoist "does
+ * this already exist"), that race is purely local and instantaneous, so it
+ * needs a local lock, not a smarter remote check. Callers awaiting the same
+ * in-flight push share its result instead of starting a second one. */
+const _pushInFlight = new Map(); // spTaskId -> Promise<todoistId | null>
+
 async function pushTaskToTodoist(spTask, reason) {
+  const inFlight = _pushInFlight.get(spTask.id);
+  if (inFlight) {
+    console.log(
+      '[todoist-sync] decision: joined already-in-flight push for SP task',
+      spTask.id,
+      'instead of starting a duplicate push - reason:',
+      reason,
+    );
+    return inFlight;
+  }
+  const promise = pushTaskToTodoistImpl(spTask, reason).finally(() => {
+    _pushInFlight.delete(spTask.id);
+  });
+  _pushInFlight.set(spTask.id, promise);
+  return promise;
+}
+
+/** Done-state is handled by the complete/delete hooks, not here. */
+async function pushTaskToTodoistImpl(spTask, reason) {
   if (spTask.repeatCfgId) {
     console.log('[todoist-sync] skip push: recurring task sync is out of scope', spTask.id);
     return null;
@@ -759,17 +824,34 @@ async function applyRemoteTaskChange(item) {
 
   if (item.is_deleted) {
     if (spTaskId && map.tasks[spTaskId] && !map.tasks[spTaskId].deleted) {
-      await PluginAPI.updateTask(spTaskId, { isDone: true });
-      map.tasks[spTaskId] = { ...map.tasks[spTaskId], deleted: true, updated: Date.now() };
+      // map.todoistTasks can carry more than one todoistId pointing at the
+      // same spTaskId - a leftover from an earlier duplicate-creation bug,
+      // where each duplicate push added its own entry without removing the
+      // last one. Only the id in map.tasks[spTaskId] is the task's current,
+      // authoritative Todoist link; deleting any OTHER (orphaned) duplicate
+      // must not flip the real task to done.
+      const isCurrentMapping = map.tasks[spTaskId].todoistId === todoistId;
+      if (isCurrentMapping) {
+        await PluginAPI.updateTask(spTaskId, { isDone: true });
+        map.tasks[spTaskId] = { ...map.tasks[spTaskId], deleted: true, updated: Date.now() };
+        console.log(
+          '[todoist-sync] decision: marked SP task',
+          spTaskId,
+          'done - reason: Todoist task',
+          todoistId,
+          'was deleted; marking done is less destructive than deleting',
+        );
+      } else {
+        console.log(
+          '[todoist-sync] decision: removed stale mapping for Todoist task',
+          todoistId,
+          '- reason: deleted, but it was not SP task',
+          spTaskId,
+          "'s current mapping (an orphaned duplicate) - SP task left untouched",
+        );
+      }
       delete map.todoistTasks[todoistId];
       await saveMap(map);
-      console.log(
-        '[todoist-sync] decision: marked SP task',
-        spTaskId,
-        'done - reason: Todoist task',
-        todoistId,
-        'was deleted; marking done is less destructive than deleting',
-      );
     }
     return;
   }
@@ -871,6 +953,11 @@ async function applyRemoteTaskChange(item) {
   const lastSynced = (map.tasks[spTaskId] && map.tasks[spTaskId].updated) || 0;
   const localChangedSinceSync = localUpdated > lastSynced;
   const remoteChangedSinceSync = remoteUpdated > lastSynced;
+  // Todoist doesn't reliably bump updated_at when a task is just (un)checked,
+  // so the done flag can't be gated behind the same "did it change" check as
+  // the content fields below - item appearing in this delta at all already
+  // means something changed server-side, so reconcile isDone unconditionally.
+  const doneMismatch = !!item.checked !== !!spTask.isDone;
 
   if (localChangedSinceSync && remoteChangedSinceSync) {
     if (localUpdated >= remoteUpdated) {
@@ -881,6 +968,7 @@ async function applyRemoteTaskChange(item) {
         todoistId,
         '- both sides changed since last sync, local is newer - keeping SP version (it will push out on its own hook)',
       );
+      if (doneMismatch) await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
       return;
     }
     console.log(
@@ -891,7 +979,8 @@ async function applyRemoteTaskChange(item) {
       '- both sides changed since last sync, remote is newer - applying Todoist version',
     );
   } else if (!remoteChangedSinceSync) {
-    return; // nothing new from Todoist
+    if (doneMismatch) await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
+    return; // nothing else new from Todoist
   }
 
   const remoteEstimateMs = todoistDurationToMs(item.duration);
@@ -906,7 +995,7 @@ async function applyRemoteTaskChange(item) {
     // absent duration on an update should leave a locally-set estimate alone.
     ...(remoteEstimateMs != null ? { timeEstimate: remoteEstimateMs } : {}),
   });
-  if (!!item.checked !== !!spTask.isDone) {
+  if (doneMismatch) {
     await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
   }
   map.tasks[spTaskId] = {
@@ -930,10 +1019,18 @@ async function applyRemoteTaskChange(item) {
  * looks it up. Handles arbitrary nesting depth via repeated passes: each
  * pass applies whatever items now have a resolvable parent, and stops once
  * a pass makes no progress (any leftovers have a parent that never resolved
- * this cycle, e.g. it's a subtask/recurring task itself and was skipped). */
+ * this cycle, e.g. it's a subtask/recurring task itself and was skipped).
+ *
+ * Each item is applied in its own try/catch so one bad item (e.g. a
+ * transient API error while resolving its section/project) can't abort the
+ * rest of the batch. Returns true if every item that was attempted
+ * succeeded - pollTodoist uses that to decide whether it's safe to advance
+ * the sync_token, so a failed item gets retried (alongside everything else,
+ * harmlessly re-applied) on the next poll instead of being silently lost. */
 async function applyRemoteTaskChangesInDependencyOrder(items) {
   const pending = [...items];
   let progressed = true;
+  let hadFailure = false;
   while (pending.length && progressed) {
     progressed = false;
     for (let i = pending.length - 1; i >= 0; i--) {
@@ -942,7 +1039,12 @@ async function applyRemoteTaskChangesInDependencyOrder(items) {
         const map = await loadMap();
         if (!map.todoistTasks[String(item.parent_id)]) continue; // retry next pass
       }
-      await applyRemoteTaskChange(item);
+      try {
+        await applyRemoteTaskChange(item);
+      } catch (e) {
+        console.error('[todoist-sync] failed to apply remote change for task', item.id, e);
+        hadFailure = true;
+      }
       pending.splice(i, 1);
       progressed = true;
     }
@@ -956,53 +1058,83 @@ async function applyRemoteTaskChangesInDependencyOrder(items) {
       'never resolved this poll cycle',
     );
   }
+  return !hadFailure;
 }
 
 /** Throws on failure - callers that need to report success/failure (e.g. a
  * manual "Sync Now" button) should call this directly. Background/interval
- * callers should use `runPollSafely` instead so a failure doesn't kill the timer. */
+ * callers should use `runPollSafely` instead so a failure doesn't kill the timer.
+ *
+ * Guarded against overlapping with itself: a slow poll (e.g. a large initial
+ * backlog) can still be running when the next interval tick - or a manual
+ * "Sync Now" click - fires. Two concurrent runs would race on the same
+ * sync_token read/write and id map, so a second call while one is already in
+ * flight fails fast instead of silently corrupting that shared state. */
+let _isPolling = false;
+
 async function pollTodoist() {
-  const token = await PluginAPI.getSecret(TOKEN_SECRET_KEY);
-  if (!token) {
-    console.log('[todoist-sync] poll skipped: no token configured');
-    return;
+  if (_isPolling) {
+    throw new Error('A Todoist sync is already in progress.');
   }
-  console.log('[todoist-sync] poll: starting');
-  await reconcileNewProjectsAndTags();
-  await reconcileUnmappedTasks();
-
-  const state = await loadSyncState();
-  const res = await todoistRequest('POST', '/sync', {
-    sync_token: state.syncToken || '*',
-    resource_types: ['items', 'projects', 'labels'],
-  });
-
-  _isApplyingRemoteChanges = true;
+  _isPolling = true;
   try {
-    for (const p of res.projects || []) {
-      await ensureSpProjectForTodoistProject(p);
+    const token = await PluginAPI.getSecret(TOKEN_SECRET_KEY);
+    if (!token) {
+      console.log('[todoist-sync] poll skipped: no token configured');
+      return;
     }
-    for (const l of res.labels || []) {
-      await ensureSpTagForTodoistLabel(l);
-    }
-    await applyRemoteTaskChangesInDependencyOrder(res.items || []);
-  } finally {
-    _isApplyingRemoteChanges = false;
-  }
+    console.log('[todoist-sync] poll: starting');
+    await reconcileNewProjectsAndTags();
+    await reconcileUnmappedTasks();
 
-  state.syncToken = res.sync_token || state.syncToken;
-  await saveSyncState(state);
-  console.log(
-    '[todoist-sync] poll: done. items:',
-    (res.items || []).length,
-    'projects:',
-    (res.projects || []).length,
-    'labels:',
-    (res.labels || []).length,
-  );
+    const state = await loadSyncState();
+    const res = await todoistRequest('POST', '/sync', {
+      sync_token: state.syncToken || '*',
+      resource_types: ['items', 'projects', 'labels'],
+    });
+
+    _isApplyingRemoteChanges = true;
+    let itemsOk = true;
+    try {
+      for (const p of res.projects || []) {
+        await ensureSpProjectForTodoistProject(p);
+      }
+      for (const l of res.labels || []) {
+        await ensureSpTagForTodoistLabel(l);
+      }
+      itemsOk = await applyRemoteTaskChangesInDependencyOrder(res.items || []);
+    } finally {
+      _isApplyingRemoteChanges = false;
+    }
+
+    // Only advance past this delta once every item in it has been applied -
+    // otherwise a failed item would never be offered again on a later poll.
+    if (itemsOk) {
+      state.syncToken = res.sync_token || state.syncToken;
+      await saveSyncState(state);
+    } else {
+      console.log(
+        '[todoist-sync] poll: not advancing sync token - one or more items failed to apply (will retry next poll)',
+      );
+    }
+    console.log(
+      '[todoist-sync] poll: done. items:',
+      (res.items || []).length,
+      'projects:',
+      (res.projects || []).length,
+      'labels:',
+      (res.labels || []).length,
+    );
+  } finally {
+    _isPolling = false;
+  }
 }
 
 async function runPollSafely() {
+  if (_isPolling) {
+    console.log('[todoist-sync] poll skipped: previous poll still in progress');
+    return;
+  }
   try {
     await pollTodoist();
     window.__todoistSyncStatus.lastPollAt = Date.now();
@@ -1152,6 +1284,10 @@ async function openConfigDialog() {
       onClick: async () => {
         if (!hasToken) {
           PluginAPI.showSnack({ msg: 'Add a Todoist API token first.', type: 'WARNING' });
+          return;
+        }
+        if (_isPolling) {
+          PluginAPI.showSnack({ msg: 'A sync is already in progress.', type: 'INFO' });
           return;
         }
         PluginAPI.showSnack({ msg: 'Syncing with Todoist…', type: 'INFO' });
