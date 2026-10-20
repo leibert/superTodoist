@@ -12,6 +12,8 @@ window.__todoistSyncStatus = {
 const TOKEN_SECRET_KEY = 'todoistApiToken';
 const TOKEN_INPUT_ID = 'todoist-sync-token-input';
 const INTERVAL_INPUT_ID = 'todoist-sync-interval-input';
+const PROJECTS_LIST_ID = 'todoist-sync-projects-list';
+const PROJECT_CHECKBOX_DATA_ATTR = 'data-todoist-sync-project-id';
 const MAP_KEY = 'idMap';
 const SETTINGS_KEY = 'settings';
 const SYNC_STATE_KEY = 'syncState';
@@ -61,6 +63,17 @@ async function loadSettings() {
 
 async function saveSettings(settings) {
   await PluginAPI.persistDataSynced(JSON.stringify(settings), SETTINGS_KEY);
+}
+
+/** null/undefined `syncedProjectIds` means "no filter configured" - sync
+ * every project, same as before this setting existed. Once the user has
+ * unchecked at least one project in the settings dialog, it becomes an
+ * explicit allow-list and a brand-new project is excluded by default until
+ * they opt it in from that dialog. */
+async function isProjectSynced(spProjectId) {
+  const settings = await loadSettings();
+  if (!settings.syncedProjectIds) return true;
+  return settings.syncedProjectIds.includes(spProjectId);
 }
 
 async function loadSyncState() {
@@ -114,6 +127,16 @@ async function todoistRequestAllPages(path) {
 // ---------------------------------------------------------------------------
 // Field helpers
 // ---------------------------------------------------------------------------
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+}
 
 function formatDuration(ms) {
   const totalMinutes = Math.round((ms || 0) / 60000);
@@ -623,6 +646,16 @@ async function pushTaskToTodoistImpl(spTask, reason) {
   }
 
   const spProjectIdForLookup = spTask.projectId || INBOX_PROJECT_ID;
+  if (!(await isProjectSynced(spProjectIdForLookup))) {
+    console.log(
+      '[todoist-sync] skip push: task',
+      spTask.id,
+      '- project',
+      spProjectIdForLookup,
+      'is excluded from sync by settings',
+    );
+    return null;
+  }
   const todoistProjectId = await ensureTodoistProjectForSpProject(spProjectIdForLookup);
 
   const { sectionName, content } = parseSectionPrefix(spTask.title);
@@ -875,6 +908,16 @@ async function applyRemoteTaskChange(item) {
 
   const projectId = await resolveSpProjectId(item.project_id);
   const spProjectIdForLookup = projectId || INBOX_PROJECT_ID;
+  if (!(await isProjectSynced(spProjectIdForLookup))) {
+    console.log(
+      '[todoist-sync] skip: task',
+      todoistId,
+      '- project',
+      spProjectIdForLookup,
+      'is excluded from sync by settings',
+    );
+    return;
+  }
   // Subtasks inherit their section from the parent in Todoist - only
   // top-level tasks get the "[Section] " title prefix.
   const sectionName =
@@ -959,6 +1002,35 @@ async function applyRemoteTaskChange(item) {
   // means something changed server-side, so reconcile isDone unconditionally.
   const doneMismatch = !!item.checked !== !!spTask.isDone;
 
+  // Same problem as the done flag above: moving a task to another Todoist
+  // project/section also doesn't reliably bump updated_at, so it can't be
+  // gated behind remoteChangedSinceSync either - compare against the map's
+  // own record of where this task last was instead.
+  const mapEntry = map.tasks[spTaskId] || {};
+  const remoteProjectIdStr = item.project_id ? String(item.project_id) : null;
+  const remoteSectionIdStr = item.section_id ? String(item.section_id) : null;
+  const locationChanged =
+    (mapEntry.lastProjectId || null) !== remoteProjectIdStr ||
+    (mapEntry.lastSectionId || null) !== remoteSectionIdStr;
+
+  const applyLocationChange = async () => {
+    await PluginAPI.updateTask(spTaskId, { title, projectId });
+    map.tasks[spTaskId] = {
+      ...map.tasks[spTaskId],
+      lastProjectId: remoteProjectIdStr,
+      lastSectionId: remoteSectionIdStr,
+      updated: Date.now(),
+    };
+    await saveMap(map);
+    console.log(
+      '[todoist-sync] decision: moved SP task',
+      spTaskId,
+      '- reason: Todoist task',
+      todoistId,
+      'moved remotely',
+    );
+  };
+
   if (localChangedSinceSync && remoteChangedSinceSync) {
     if (localUpdated >= remoteUpdated) {
       console.log(
@@ -969,6 +1041,7 @@ async function applyRemoteTaskChange(item) {
         '- both sides changed since last sync, local is newer - keeping SP version (it will push out on its own hook)',
       );
       if (doneMismatch) await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
+      if (locationChanged) await applyLocationChange();
       return;
     }
     console.log(
@@ -980,6 +1053,7 @@ async function applyRemoteTaskChange(item) {
     );
   } else if (!remoteChangedSinceSync) {
     if (doneMismatch) await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
+    if (locationChanged) await applyLocationChange();
     return; // nothing else new from Todoist
   }
 
@@ -1277,6 +1351,26 @@ async function openConfigDialog() {
     (settings.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS) / 60000,
   );
 
+  // null means "no filter configured yet" - every project (including ones
+  // created after this dialog was last saved) counts as checked.
+  const syncedProjectIds = settings.syncedProjectIds || null;
+  const isChecked = (id) => !syncedProjectIds || syncedProjectIds.includes(id);
+
+  const spProjects = (await PluginAPI.getAllProjects())
+    .filter((p) => !p.isArchived)
+    .sort((a, b) => a.title.localeCompare(b.title));
+  const projectRows = [{ id: INBOX_PROJECT_ID, title: 'Inbox' }, ...spProjects]
+    .map(
+      (p) => `
+      <label style="display:block;">
+        <input type="checkbox" ${PROJECT_CHECKBOX_DATA_ATTR}="${escapeHtml(p.id)}" ${
+          isChecked(p.id) ? 'checked' : ''
+        } />
+        ${escapeHtml(p.title)}
+      </label>`,
+    )
+    .join('');
+
   const buttons = [
     { label: 'Cancel' },
     {
@@ -1315,11 +1409,25 @@ async function openConfigDialog() {
 
         const intervalInput = document.getElementById(INTERVAL_INPUT_ID);
         const minutes = intervalInput ? parseInt(intervalInput.value, 10) : NaN;
+
+        const checkboxes = Array.from(
+          document.querySelectorAll(`#${PROJECTS_LIST_ID} [${PROJECT_CHECKBOX_DATA_ATTR}]`),
+        );
+        const newSettings = await loadSettings();
         if (!isNaN(minutes) && minutes > 0) {
-          const newSettings = await loadSettings();
           newSettings.pollIntervalMs = minutes * 60000;
-          await saveSettings(newSettings);
         }
+        if (checkboxes.length) {
+          const checkedIds = checkboxes
+            .filter((cb) => cb.checked)
+            .map((cb) => cb.getAttribute(PROJECT_CHECKBOX_DATA_ATTR));
+          // Every box checked = no restriction (store null so future new
+          // projects are included automatically, same as before this
+          // setting existed); otherwise persist the explicit allow-list.
+          newSettings.syncedProjectIds =
+            checkedIds.length === checkboxes.length ? null : checkedIds;
+        }
+        await saveSettings(newSettings);
 
         PluginAPI.showSnack({ msg: 'Todoist Sync settings saved.', type: 'SUCCESS' });
 
@@ -1347,6 +1455,9 @@ async function openConfigDialog() {
       <p class="text-muted">Find this in Todoist under Settings &rarr; Integrations &rarr; Developer.</p>
       <label for="${INTERVAL_INPUT_ID}" style="display:block; margin-top: var(--s2);">Poll interval (minutes)</label>
       <input id="${INTERVAL_INPUT_ID}" type="number" min="1" value="${currentMinutes}" style="width: 100%;" />
+      <label style="display:block; margin-top: var(--s2);">Projects to sync with Todoist</label>
+      <p class="text-muted">Unchecked projects are skipped entirely - no tasks are pushed or pulled for them. Leave everything checked to sync every project (including ones you add later).</p>
+      <div id="${PROJECTS_LIST_ID}">${projectRows}</div>
     `,
     buttons,
   });

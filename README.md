@@ -41,7 +41,7 @@ docker-compose.debug.yml Docker-only override: headed browser + noVNC, for visua
 1. In SP, go to **Settings → Plugins**.
 2. Under **Install Plugin**, click **Choose Plugin File** and select `todoist-sync-plugin.zip` from this repo (rebuild it first if you've edited `plugin.js`: `cd todoist-sync-plugin && zip -j ../todoist-sync-plugin.zip manifest.json plugin.js`).
 3. Find the **Todoist Sync** card in the plugin list and turn its toggle on.
-4. Click the gear icon on that card, paste your Todoist API token (Todoist → Settings → Integrations → Developer), optionally adjust the poll interval, and click **Save**.
+4. Click the gear icon on that card, paste your Todoist API token (Todoist → Settings → Integrations → Developer), optionally adjust the poll interval and uncheck any projects you don't want synced, and click **Save**.
 
 Sync starts immediately (`onReady` checks for a token and begins polling) and continues as long as that SP instance/tab is open. Requires SP `14.0.0+` (see `manifest.json`).
 
