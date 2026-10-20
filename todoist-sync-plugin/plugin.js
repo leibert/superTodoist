@@ -1359,7 +1359,14 @@ async function openConfigDialog() {
   const spProjects = (await PluginAPI.getAllProjects())
     .filter((p) => !p.isArchived)
     .sort((a, b) => a.title.localeCompare(b.title));
-  const projectRows = [{ id: INBOX_PROJECT_ID, title: 'Inbox' }, ...spProjects]
+  // getAllProjects() already includes Inbox as a real entry (its id is the
+  // same INBOX_PROJECT_ID sentinel used elsewhere) - only add a synthetic
+  // one as a fallback if some SP version doesn't surface it that way.
+  const hasInboxRow = spProjects.some((p) => p.id === INBOX_PROJECT_ID);
+  const projectRows = [
+    ...(hasInboxRow ? [] : [{ id: INBOX_PROJECT_ID, title: 'Inbox' }]),
+    ...spProjects,
+  ]
     .map(
       (p) => `
       <label style="display:block;">
