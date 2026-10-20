@@ -246,6 +246,10 @@ A fresh profile seeds a few default demo tasks before sync is configured, so if 
 - **Todoist → SP** (changes made on Todoist's side, new projects/labels, and the reconciliation pass above): polled every 2 minutes by default. Configurable in the plugin's own settings dialog (gear icon on its card, Settings → Plugins) — no env var, since it's stored in SP's plugin settings.
 - **SP ↔ Nextcloud/WebDAV** (SP's own data sync, separate from Todoist): pushes local changes promptly; pulls roughly every 60 seconds (observed, not documented).
 
+Moving a task to a different Todoist project or section is picked up the same way as any other Todoist-side change above (next poll cycle) — Todoist doesn't reliably bump a task's `updated_at` on a pure move, so the plugin tracks each task's last-known project/section itself rather than relying on that timestamp.
+
+By default every project (SP's Inbox included) syncs in both directions. To limit sync to specific projects, open the plugin's settings dialog (gear icon on its card, Settings → Plugins) and uncheck the ones to exclude — same dialog as poll interval, so for Option B that means going through the [noVNC debug view](#viewing-the-container-live), since `bootstrap.js` only sets the Todoist token on first boot, not this. A project you exclude still gets name-matched/mirrored as an empty project on the other side (so it shows up here to opt back in later); only its tasks are skipped. A brand-new project is included by default until you've excluded at least one project, after which new projects default to excluded until you check them here.
+
 ## Troubleshooting
 
 **CORS errors (setup fails, or sync uploads fail intermittently).** See [CORS requirements](#cors-requirements) above.
