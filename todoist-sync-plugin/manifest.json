@@ -7,5 +7,22 @@
   "minSupVersion": "14.0.0",
   "hooks": ["taskCreated", "taskComplete", "taskUpdate", "taskDelete", "projectListUpdate"],
   "permissions": ["http"],
-  "allowedHosts": ["api.todoist.com"]
+  "allowedHosts": ["api.todoist.com"],
+  "dataSharing": [
+    {
+      "recipient": "Todoist",
+      "hosts": ["api.todoist.com"],
+      "data": [
+        "credentials",
+        "taskTitles",
+        "taskNotes",
+        "taskSchedule",
+        "taskStatus",
+        "timeTracked",
+        "projectAndTagNames",
+        "ids"
+      ],
+      "privacyPolicyUrl": "https://todoist.com/privacy"
+    }
+  ]
 }
