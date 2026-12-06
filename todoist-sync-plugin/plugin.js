@@ -439,6 +439,56 @@ async function reconcileUnmappedTasks() {
   }
 }
 
+/** Pull-side counterpart to the closeReconciledDoneTask catch-up above: a
+ * completion that happened on Todoist's side never resurfaces on its own if
+ * the incremental delta that reported it was missed (e.g. this instance was
+ * offline, errored on that poll, or its sync_token got reset to a full sync -
+ * a full sync only returns currently-active items, so an already-completed
+ * task is simply absent from it rather than reported as checked). Todoist
+ * only announces a checked:true transition once, at the moment it happens;
+ * there's no way to ask it to resend that event later. So instead this
+ * cross-checks every locally-open, already-mapped task against Todoist's
+ * current active-task list on every poll: if Todoist no longer considers it
+ * active (completed or deleted there) and SP is still showing it open, close
+ * it locally - same "mark done rather than guess/delete" rule already used
+ * for is_deleted in applyRemoteTaskChange. */
+async function reconcileMissedCompletions() {
+  try {
+    const map = await loadMap();
+    const mappedEntries = Object.entries(map.tasks).filter(
+      ([, entry]) => entry.todoistId && !entry.deleted,
+    );
+    if (!mappedEntries.length) return;
+
+    const activeTasks = await todoistRequestAllPages('/tasks');
+    const activeIds = new Set(activeTasks.map((t) => String(t.id)));
+
+    const spTasks = await PluginAPI.getTasks();
+    const spTasksById = new Map(spTasks.map((t) => [t.id, t]));
+
+    let changed = false;
+    for (const [spTaskId, entry] of mappedEntries) {
+      const spTask = spTasksById.get(spTaskId);
+      if (!spTask || spTask.isDone) continue;
+      if (activeIds.has(entry.todoistId)) continue;
+
+      await PluginAPI.updateTask(spTaskId, { isDone: true });
+      map.tasks[spTaskId] = { ...entry, updated: Date.now(), doneSynced: true };
+      changed = true;
+      console.log(
+        '[todoist-sync] decision: marked SP task',
+        spTaskId,
+        'done - reason: Todoist task',
+        entry.todoistId,
+        'is no longer active on Todoist (completed or deleted there) but a sync delta reporting that was never received',
+      );
+    }
+    if (changed) await saveMap(map);
+  } catch (e) {
+    console.error('[todoist-sync] failed to reconcile missed completions', e);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Push: SP -> Todoist
 // ---------------------------------------------------------------------------
@@ -1177,6 +1227,7 @@ async function pollTodoist() {
         await ensureSpTagForTodoistLabel(l);
       }
       itemsOk = await applyRemoteTaskChangesInDependencyOrder(res.items || []);
+      await reconcileMissedCompletions();
     } finally {
       _isApplyingRemoteChanges = false;
     }
