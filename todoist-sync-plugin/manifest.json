@@ -1,7 +1,7 @@
 {
   "id": "todoist-sync",
   "name": "Todoist Sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Bidirectional task sync between Super Productivity and Todoist.",
   "manifestVersion": 1,
   "minSupVersion": "14.0.0",

@@ -1296,8 +1296,14 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_UPDATE, async (payload) => {
     console.log('[todoist-sync] skip push: change originated from our own Todoist pull');
     return;
   }
+  // payload.changes carries the intended mutation (e.g. dueDay from dragging a
+  // task onto "Today" in the planner) even when SP's own reducer doesn't write
+  // it onto the task entity - planTaskForDay only adds the task to the virtual
+  // TODAY_TAG's task list for the "today" case, leaving task.dueDay untouched.
+  // Merging changes on top of task ensures we push what the user actually did.
+  const effectiveTask = { ...payload.task, ...payload.changes };
   try {
-    await pushTaskToTodoist(payload.task, 'SP task updated');
+    await pushTaskToTodoist(effectiveTask, 'SP task updated');
   } catch (e) {
     console.error('[todoist-sync] failed to push updated SP task', payload.taskId, e);
   }
