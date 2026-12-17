@@ -853,6 +853,13 @@ async function reconcileUnmappedTasksInBatch() {
  * active (completed or deleted there) and SP is still showing it open, close
  * it locally - same "mark done rather than guess/delete" rule already used
  * for is_deleted in applyRemoteTaskChange. */
+// If Todoist suddenly reports many linked tasks as gone at once, its task list
+// is far more likely incomplete than all of them finished: skip instead of
+// completing them in bulk. Completions reported by the sync update itself are
+// applied before this and are not affected.
+const MISSING_TASKS_SAFETY_MIN = 5;
+const MISSING_TASKS_SAFETY_RATIO = 0.2;
+
 async function reconcileMissedCompletions() {
   try {
     const map = await loadMap();
@@ -867,12 +874,23 @@ async function reconcileMissedCompletions() {
     const spTasks = await PluginAPI.getTasks();
     const spTasksById = new Map(spTasks.map((t) => [t.id, t]));
 
-    let changed = false;
-    for (const [spTaskId, entry] of mappedEntries) {
+    const open = mappedEntries.filter(([spTaskId]) => {
       const spTask = spTasksById.get(spTaskId);
-      if (!spTask || spTask.isDone) continue;
-      if (activeIds.has(entry.todoistId)) continue;
+      return spTask && !spTask.isDone;
+    });
+    const missing = open.filter(([, entry]) => !activeIds.has(entry.todoistId));
+    if (
+      missing.length >= MISSING_TASKS_SAFETY_MIN &&
+      missing.length > open.length * MISSING_TASKS_SAFETY_RATIO
+    ) {
+      const msg = `Todoist's task list is missing ${missing.length} of ${open.length} linked open tasks; not marking them done. If they really are finished in Todoist, complete them in Super Productivity.`;
+      console.error('[todoist-sync]', msg);
+      window.__todoistSyncStatus.lastWarning = msg;
+      return;
+    }
 
+    let changed = false;
+    for (const [spTaskId, entry] of missing) {
       await PluginAPI.updateTask(spTaskId, { isDone: true });
       map.tasks[spTaskId] = { ...entry, updated: Date.now(), doneSynced: true };
       changed = true;
@@ -897,12 +915,13 @@ async function reconcileMissedCompletions() {
 /** Mirrors content fields only (content/description/labels/due/duration).
  * project_id and section_id are NOT valid on Todoist's task-update endpoint -
  * moving a task requires the separate /move endpoint, handled by pushTaskToTodoist. */
-async function buildTodoistContentFields(spTask, content, labelNames, isUpdate) {
+async function buildTodoistContentFields(spTask, content, labelNames, isUpdate, keepRemoteDue) {
   return {
     content: content || '(untitled)',
     description: spTask.notes || '',
     labels: labelNames,
-    ...toTodoistDueFields(spTask, isUpdate),
+    // A task that repeats in Todoist keeps the due date Todoist manages.
+    ...(keepRemoteDue ? {} : toTodoistDueFields(spTask, isUpdate)),
     ...toTodoistDurationFields(spTask),
   };
 }
@@ -1045,6 +1064,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
       spTask.title,
       labelNames,
       isUpdate,
+      !!(isUpdate && existing.recurring),
     );
 
     if (isUpdate) {
@@ -1116,7 +1136,13 @@ async function pushTaskToTodoistImpl(spTask, reason) {
     ? await ensureTodoistSection(spProjectIdForLookup, todoistProjectId, sectionName)
     : null;
 
-  const contentFields = await buildTodoistContentFields(spTask, content, labelNames, isUpdate);
+  const contentFields = await buildTodoistContentFields(
+    spTask,
+    content,
+    labelNames,
+    isUpdate,
+    !!(isUpdate && existing.recurring),
+  );
 
   if (isUpdate) {
     await todoistRequest('POST', `/tasks/${existing.todoistId}`, contentFields);
@@ -1251,7 +1277,7 @@ async function ensureSpTagForTodoistLabel(remoteLabel) {
     debugLog('[todoist-sync] decision: created SP tag', remoteLabel.name);
   }
   map.tags[spTagId] = {
-    todoistId: String(remoteLabel.id),
+    todoistId: remoteLabel.id != null ? String(remoteLabel.id) : null,
     todoistName: remoteLabel.name,
     updated: Date.now(),
   };
@@ -1278,12 +1304,10 @@ async function resolveSpTagId(labelName) {
   const map = await loadMap();
   const known = map.todoistLabels[labelName.toLowerCase()];
   if (known) return known;
-  debugLog(
-    '[todoist-sync] warning: label',
-    labelName,
-    'referenced by a task but not yet known locally; will link once it syncs as its own label change',
-  );
-  return null;
+  // Not seen as a label of its own (e.g. a shared label from a collaborator):
+  // link or create the SP tag now. Dropping it would remove the label from the
+  // Todoist task on the next push from SP.
+  return ensureSpTagForTodoistLabel({ id: null, name: labelName });
 }
 
 /** Pull-side mirror of findUnmappedTodoistTaskByContent: the same
@@ -1312,11 +1336,26 @@ async function findUnmappedSpTaskByTitle(map, title, { projectId, parentId }) {
 }
 
 async function applyRemoteTaskChange(item) {
-  if (item.due && item.due.is_recurring) return; // recurring tasks out of scope
-
   const map = await loadMap();
   const todoistId = String(item.id);
   const spTaskId = map.todoistTasks[todoistId];
+  const entry = spTaskId && map.tasks[spTaskId];
+
+  if (item.due && item.due.is_recurring) {
+    // Recurring tasks are not synced. A linked task made recurring in Todoist
+    // is flagged, so a push from SP never replaces its repeating due date
+    // with a one-off one.
+    if (entry && !entry.recurring) {
+      map.tasks[spTaskId] = { ...entry, recurring: true };
+      await saveMap(map);
+    }
+    return;
+  }
+  if (entry && entry.recurring) {
+    const { recurring, ...rest } = entry; // no longer recurring in Todoist
+    map.tasks[spTaskId] = rest;
+    await saveMap(map);
+  }
 
   if (item.is_deleted) {
     if (spTaskId && map.tasks[spTaskId] && !map.tasks[spTaskId].deleted) {

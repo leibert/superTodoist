@@ -4,11 +4,10 @@
  * Headless bootstrap for running the Todoist Sync plugin 24/7 against a
  * self-hosted Super Productivity web build, driven by Playwright/Chromium.
  *
- * All of the selectors below were confirmed by hand against a real running
- * instance of johannesjo/super-productivity:v18.21.1 (see docker-compose.yml)
- * -- not guessed from general SP knowledge. If SP_WEB_IMAGE is bumped to a
- * newer major version, re-verify this file against the real running app
- * before trusting it; Angular Material's auto-generated ids/classes
+ * The selectors below target johannesjo/super-productivity:v20.3.2 (see
+ * docker-compose.yml). They were first confirmed by hand against v18.21.1 and
+ * updated for v20.3.2 from its source templates. If the image is bumped,
+ * re-verify this file against the real running app before trusting it; Angular Material's auto-generated ids/classes
  * (formly_*, mat-mdc-*) are NOT used here for anything load-bearing, but the
  * component tag names (onboarding-preset-selection, dialog-sync-conflict)
  * and the app's own "e2e-*" test classes could still move between versions.
@@ -17,6 +16,7 @@
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 const SP_URL = process.env.SP_URL || 'http://sp-web:80/';
 const TODOIST_API_TOKEN = process.env.TODOIST_API_TOKEN || '';
@@ -58,10 +58,10 @@ const SCREENSHOT_INTERVAL_MS = Number(process.env.SCREENSHOT_INTERVAL_SECONDS ||
 const SCREENSHOT_KEEP = Number(process.env.SCREENSHOT_KEEP || 12);
 const CONFLICT_WATCH_INTERVAL_MS = 5000;
 // Which side wins when SP's own sync-conflict dialog appears with nobody
-// present to click it. This bridge container is the always-on hub, so its
-// local state is treated as authoritative by default -- override to
-// 'remote' if this instance should defer to other devices instead.
-const SYNC_CONFLICT_DEFAULT = (process.env.SYNC_CONFLICT_DEFAULT || 'local').toLowerCase();
+// present to click it. 'remote' (the default) keeps the data already on your
+// sync server; 'local' would overwrite it with this container's copy, which
+// on a fresh profile is close to empty.
+const SYNC_CONFLICT_DEFAULT = (process.env.SYNC_CONFLICT_DEFAULT || 'remote').toLowerCase();
 const HEADLESS = process.env.HEADLESS_DEBUG !== 'true';
 
 function log(...args) {
@@ -108,35 +108,88 @@ async function dismissOnboardingIfPresent(page) {
 
 async function gotoSettingsTab(page, tabLabel) {
   await page.goto(`${SP_URL}#/config`, { waitUntil: 'networkidle', timeout: 60000 });
-  await page.locator('.mat-mdc-tab .tab-label', { hasText: tabLabel }).click();
+  await clickTab(page, tabLabel);
+}
+
+// Tabs are matched by their ARIA role and text rather than SP's CSS classes,
+// which changed between SP 18 and 20.
+async function clickTab(page, tabLabel) {
+  await page.locator('[role="tab"]', { hasText: tabLabel }).first().click();
   await page.waitForTimeout(600);
 }
 
-function pluginCardLocator(page) {
-  // Each installed plugin renders as a mat-card with a "<th>ID:</th><td>id</td>"
-  // row. Built-in plugins (Todoist Import, GitHub Issues, etc.) render the
-  // same way, so matching on the id text is the only reliable way to find
-  // *our* plugin instead of one of SP's many bundled ones.
-  return page.locator('mat-card', { has: page.locator('td', { hasText: 'todoist-sync' }) });
+function pluginRowLocator(page) {
+  // SP 20 renders each plugin as <li class="plugin-row" data-plugin-id="...">.
+  return page.locator('li.plugin-row[data-plugin-id="todoist-sync"]');
+}
+
+/** Reads "version" from manifest.json inside the plugin ZIP, with no
+ * dependencies: finds the entry in the ZIP's central directory and inflates it. */
+function readZipManifestVersion(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  let eocd = buf.length - 22;
+  while (eocd >= 0 && buf.readUInt32LE(eocd) !== 0x06054b50) eocd--;
+  if (eocd < 0) throw new Error('plugin ZIP has no end-of-central-directory record');
+  const entries = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  for (let i = 0; i < entries; i++) {
+    const method = buf.readUInt16LE(p + 10);
+    const compSize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const localOffset = buf.readUInt32LE(p + 42);
+    const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+    if (name === 'manifest.json') {
+      const lNameLen = buf.readUInt16LE(localOffset + 26);
+      const lExtraLen = buf.readUInt16LE(localOffset + 28);
+      const start = localOffset + 30 + lNameLen + lExtraLen;
+      const raw = buf.subarray(start, start + compSize);
+      const data = method === 8 ? zlib.inflateRawSync(raw) : raw;
+      return JSON.parse(data.toString('utf8')).version;
+    }
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error('plugin ZIP has no manifest.json');
+}
+
+async function uploadPluginZip(page) {
+  await page.locator('input[type="file"][accept=".zip"]').setInputFiles(PLUGIN_ZIP_PATH);
+  // SP 20 asks to confirm every uploaded plugin (risk list + data sharing).
+  const confirmBtn = page.locator('dialog-confirm button[e2e="confirmBtn"]');
+  await confirmBtn.waitFor({ state: 'visible', timeout: 10000 });
+  await confirmBtn.click();
+  await page.waitForTimeout(1500);
 }
 
 async function ensurePluginInstalledAndEnabled(page) {
   await gotoSettingsTab(page, 'Plugins');
+  // Uploaded plugins are listed (and installed) on the Community tab.
+  await clickTab(page, 'Community');
 
-  let card = pluginCardLocator(page);
-  if (await card.count()) {
-    log('SKIP install: plugin "todoist-sync" already installed');
+  const zipVersion = readZipManifestVersion(PLUGIN_ZIP_PATH);
+  let row = pluginRowLocator(page);
+  if (!(await row.count())) {
+    log('ACT install: uploading plugin zip', PLUGIN_ZIP_PATH, 'version', zipVersion);
+    await uploadPluginZip(page);
   } else {
-    log('ACT install: uploading plugin zip', PLUGIN_ZIP_PATH);
-    await page.locator('input[type="file"][accept=".zip"]').setInputFiles(PLUGIN_ZIP_PATH);
-    await page.waitForTimeout(1500);
-    card = pluginCardLocator(page);
-    if (!(await card.count())) {
-      throw new Error('plugin zip was uploaded but no matching plugin card appeared');
+    const meta = (await row.locator('.plugin-row-meta').innerText()).trim();
+    const installed = (meta.match(/v(\d+(?:\.\d+)*)/) || [])[1];
+    if (installed === zipVersion) {
+      log('SKIP install: plugin "todoist-sync" version', installed, 'already installed');
+    } else {
+      // Re-uploading under the same id replaces the code; the token, settings
+      // and ID map are kept. Removing the plugin first would delete them.
+      log('ACT upgrade: plugin "todoist-sync"', installed, '->', zipVersion);
+      await uploadPluginZip(page);
     }
   }
+  row = pluginRowLocator(page);
+  if (!(await row.count())) {
+    throw new Error('plugin zip was uploaded but no matching plugin row appeared');
+  }
 
-  const toggle = card.locator('mat-slide-toggle button[role="switch"]');
+  const toggle = row.locator('mat-slide-toggle button[role="switch"]');
   const enabled = (await toggle.getAttribute('aria-checked')) === 'true';
   if (enabled) {
     log('SKIP enable: plugin already enabled');
@@ -146,7 +199,7 @@ async function ensurePluginInstalledAndEnabled(page) {
     await page.waitForTimeout(1500);
   }
 
-  return card;
+  return row;
 }
 
 async function ensureTokenConfigured(page, card) {
@@ -364,8 +417,14 @@ async function main() {
     headless: HEADLESS,
     args: ['--no-sandbox'],
   });
-  // The plugin logs only errors by default; this headless hub wants the full trail.
-  await context.addInitScript(() => localStorage.setItem('todoistSyncDebug', '1'));
+  await context.addInitScript(() => {
+    // The plugin logs only errors by default; this headless hub wants the full trail.
+    localStorage.setItem('todoistSyncDebug', '1');
+    // Never create SP's first-run example task: this profile only mirrors the
+    // data on your sync server, and a local task would make the first sync
+    // conflict with it.
+    localStorage.setItem('SUP_EXAMPLE_TASKS_CREATED', 'true');
+  });
   const page = context.pages()[0] || (await context.newPage());
 
   page.on('console', (msg) => log(`[sp:${msg.type()}]`, msg.text()));

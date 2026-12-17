@@ -1,6 +1,6 @@
 services:
   sp-web:
-    image: johannesjo/super-productivity:v18.21.1
+    image: johannesjo/super-productivity:v20.3.2
     restart: unless-stopped
     expose:
       - "80"
@@ -24,7 +24,7 @@ services:
       WEBDAV_USER: ${WEBDAV_USER:-}
       WEBDAV_PASSWORD: ${WEBDAV_PASSWORD:-}
       WEBDAV_SYNC_FOLDER_PATH: ${WEBDAV_SYNC_FOLDER_PATH:-}
-      SYNC_CONFLICT_DEFAULT: ${SYNC_CONFLICT_DEFAULT:-local}
+      SYNC_CONFLICT_DEFAULT: ${SYNC_CONFLICT_DEFAULT:-remote}
       PLUGIN_ZIP_PATH: /data/todoist-sync-plugin.zip
       PROFILE_DIR: /data/chromium-profile
       SCREENSHOT_DIR: /data/screenshots
