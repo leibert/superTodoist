@@ -54,7 +54,7 @@ The plugin talks only to `api.todoist.com`. It sends task titles, notes, due dat
 ## Limitations
 
 - Recurring tasks are not synced.
-- The task ID map is stored in a single Super Productivity plugin data entry, which is capped at 256 KB. Deleted and completed tasks stay in it, so after roughly 1,200 synced tasks (lifetime total) new mappings will stop being saved.
+- Version 1.2.0 changed how the task ID map is stored and converts the old map on first start. Update every device that has a Todoist token set: a device still on 1.1.0 or older stops syncing (with errors in the console) once another device has converted the map.
 - Super Productivity versions below `20.0.0` read `#tag`, `@date` and `+project` in imported Todoist titles as their own short syntax.
 
 ## Option B — run it 24/7 in Docker
