@@ -53,6 +53,7 @@ The plugin talks only to `api.todoist.com`. It sends task titles, notes, due dat
 
 ## Limitations
 
+- Todoist allows 1,000 requests per 15 minutes. The first sync of an existing Super Productivity list creates Todoist tasks 100 per request, and if Todoist still reports the limit, the plugin pauses syncing for 1 minute, doubling up to 15 minutes, then catches up.
 - Recurring tasks are not synced.
 - Version 1.2.0 changed how the task ID map is stored and converts the old map on first start. Update every device that has a Todoist token set: a device still on 1.1.0 or older stops syncing (with errors in the console) once another device has converted the map.
 - Super Productivity versions below `20.0.0` read `#tag`, `@date` and `+project` in imported Todoist titles as their own short syntax.
