@@ -21,7 +21,7 @@ Both use the same plugin. Docker just gives you an always-on SP instance with it
 
 ## Prerequisites
 
-- **Option A:** Super Productivity `18.14.0+` (desktop app or a web build) and a Todoist account.
+- **Option A:** Super Productivity `20.0.0+` (desktop app or a web build) and a Todoist account.
 - **Option B:** Docker and the Docker Compose plugin plus a Todoist account. A Nextcloud or other WebDAV server used to sync to your local instance
 
 ## Layout
@@ -45,7 +45,7 @@ docker-compose.debug.yml Docker-only override: headed browser + noVNC, for visua
 3. Find the **Todoist Sync** card in the plugin list and turn its toggle on.
 4. Click the gear icon on that card, paste your Todoist API token (Todoist → Settings → Integrations → Developer), optionally adjust the poll interval and uncheck any projects you don't want synced, and click **Save**.
 
-Sync starts immediately (`onReady` checks for a token and begins polling) and continues as long as that SP instance/tab is open. Requires SP `18.14.0+` (see `manifest.json`).
+Sync starts immediately (`onReady` checks for a token and begins polling) and continues as long as that SP instance/tab is open. Requires SP `20.0.0+` (see `manifest.json`).
 
 ## What gets sent where
 
@@ -54,9 +54,9 @@ The plugin talks only to `api.todoist.com`. It sends task titles, notes, due dat
 ## Limitations
 
 - Todoist allows 1,000 requests per 15 minutes. The first sync of an existing Super Productivity list creates Todoist tasks 100 per request, and if Todoist still reports the limit, the plugin pauses syncing for 1 minute, doubling up to 15 minutes, then catches up.
-- Recurring tasks are not synced.
+- Recurring tasks are not synced. A linked task that is later made recurring in Todoist keeps syncing its title, notes and labels, but Super Productivity never changes its due date.
+- If Todoist reports at least 5 linked open tasks, and more than a fifth of them, as gone in one sync, the plugin assumes its task list is incomplete and leaves them open rather than marking them done (an error in the console says so). Completions that Todoist reports directly are not affected.
 - Version 1.2.0 changed how the task ID map is stored and converts the old map on first start. Update every device that has a Todoist token set: a device still on 1.1.0 or older stops syncing (with errors in the console) once another device has converted the map.
-- Super Productivity versions below `20.0.0` read `#tag`, `@date` and `+project` in imported Todoist titles as their own short syntax.
 
 ## Option B — run it 24/7 in Docker
 
@@ -69,7 +69,7 @@ Setup:
    - `SYNC_PROVIDER` — `nextcloud` (default) or `webdav`, for Super Productivity's own data sync (separate from Todoist). Fill in only the matching block below it:
      - `nextcloud`: `NEXTCLOUD_URL` / `NEXTCLOUD_USER` / `NEXTCLOUD_APP_PASSWORD` / `NEXTCLOUD_SYNC_FOLDER_PATH`. `NEXTCLOUD_URL` is the bare server root (e.g. `https://cloud.example.com`), **not** the `/remote.php/dav/files/...` path — SP builds that itself from the URL + username. The password must be a Nextcloud **app password** (Nextcloud → Settings → Security → App passwords), not your account login password.
      - `webdav`: `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASSWORD` / `WEBDAV_SYNC_FOLDER_PATH`. Unlike Nextcloud, SP does **not** build the DAV path for you — `WEBDAV_URL` must be the full base URL to sync against (e.g. `https://your-server/remote.php/dav/files/yourUserName/`). SP's own UI marks this provider "experimental and provided as-is, without support"; prefer `nextcloud` when talking to a Nextcloud server.
-   - `SYNC_CONFLICT_DEFAULT` — `local` or `remote`; how to resolve conflicts with SuperProductivity syncing. This should generally be remote.
+   - `SYNC_CONFLICT_DEFAULT` — `remote` (default) or `local`: which side wins if Super Productivity's sync-conflict dialog appears with nobody there to click it. Keep `remote`: `local` overwrites your sync server with this container's copy, which on a fresh or reset container is close to empty.
 2. Build and start:
    ```
    docker compose up -d --build
@@ -250,7 +250,7 @@ docker volume rm supertodoist_sp-bridge-profile
 docker compose up -d --build
 ```
 
-A fresh profile seeds a few default demo tasks before sync is configured, so if your Nextcloud/WebDAV sync folder already has real data, expect the sync-conflict dialog once — `SYNC_CONFLICT_DEFAULT` decides which side wins.
+The bridge stops a fresh profile from creating Super Productivity's example task, so the first sync simply downloads your existing data. If a conflict dialog still appears, `SYNC_CONFLICT_DEFAULT` (default `remote`) decides which side wins.
 
 ## Sync intervals:
 
