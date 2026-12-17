@@ -364,6 +364,8 @@ async function main() {
     headless: HEADLESS,
     args: ['--no-sandbox'],
   });
+  // The plugin logs only errors by default; this headless hub wants the full trail.
+  await context.addInitScript(() => localStorage.setItem('todoistSyncDebug', '1'));
   const page = context.pages()[0] || (await context.newPage());
 
   page.on('console', (msg) => log(`[sp:${msg.type()}]`, msg.text()));

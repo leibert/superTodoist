@@ -1,4 +1,13 @@
-console.log('[todoist-sync] plugin.js loaded');
+// Routine logging is off by default so task data stays out of the console.
+// To enable it, run localStorage.setItem('todoistSyncDebug', '1') in DevTools
+// and reload. Errors are always logged.
+const DEBUG =
+  typeof localStorage !== 'undefined' && localStorage.getItem('todoistSyncDebug') === '1';
+function debugLog(...args) {
+  if (DEBUG) console.log(...args);
+}
+
+debugLog('[todoist-sync] plugin.js loaded');
 
 // Exposed on window so external tooling (e.g. a headless-deployment bootstrap
 // script) can read plugin status via page.evaluate() without scraping the DOM.
@@ -53,7 +62,7 @@ async function saveMap(map) {
 PluginAPI.registerHook(PluginAPI.Hooks.PERSISTED_DATA_CHANGED, async () => {
   const raw = await PluginAPI.loadSyncedData(MAP_KEY);
   _mapCache = raw ? JSON.parse(raw) : _mapCache;
-  console.log('[todoist-sync] id map reloaded after remote sync');
+  debugLog('[todoist-sync] id map reloaded after remote sync');
 });
 
 async function loadSettings() {
@@ -152,13 +161,19 @@ function toTodoistDueFields(task, isUpdate) {
   return isUpdate ? { due_string: 'no date' } : {};
 }
 
-/** Todoist `due` object -> SP due fields. */
+/** Todoist `due` object -> SP due fields. API v1 puts both all-day dates and
+ * date-times in `date` ("YYYY-MM-DD" vs "YYYY-MM-DDTHH:MM:SS[Z]"). A time
+ * without "Z" is the user's local time, which is how `new Date` reads it. */
 function fromTodoistDue(due) {
-  if (!due) return { dueDay: null, dueWithTime: null };
-  if (due.datetime) return { dueDay: null, dueWithTime: new Date(due.datetime).getTime() };
-  if (due.date) return { dueDay: due.date, dueWithTime: null };
-  return { dueDay: null, dueWithTime: null };
+  const value = due && (due.datetime || due.date);
+  if (!value) return { dueDay: null, dueWithTime: null };
+  if (value.includes('T')) return { dueDay: null, dueWithTime: new Date(value).getTime() };
+  return { dueDay: value, dueWithTime: null };
 }
+
+/** Titles coming from Todoist must be stored as written: without this, SP reads
+ * "#tag", "@date" or "+project" in them as its own short syntax (SP 20+). */
+const KEEP_TITLE = { isIgnoreShortSyntax: true };
 
 const DEFAULT_IMPORTED_ESTIMATE_MS = 15 * 60 * 1000;
 
@@ -222,7 +237,7 @@ async function ensureTodoistProjectForSpProject(spProjectId) {
       map.projects[spProjectId] = { todoistId: String(inbox.id), updated: Date.now() };
       map.todoistProjects[String(inbox.id)] = spProjectId;
       await saveMap(map);
-      console.log('[todoist-sync] decision: linked SP Inbox to Todoist Inbox project', inbox.id);
+      debugLog('[todoist-sync] decision: linked SP Inbox to Todoist Inbox project', inbox.id);
       return String(inbox.id);
     }
   }
@@ -235,7 +250,7 @@ async function ensureTodoistProjectForSpProject(spProjectId) {
   let todoistId;
   if (match) {
     todoistId = String(match.id);
-    console.log(
+    debugLog(
       '[todoist-sync] decision: linked existing Todoist project by name match',
       title,
       todoistId,
@@ -243,7 +258,7 @@ async function ensureTodoistProjectForSpProject(spProjectId) {
   } else {
     const created = await todoistRequest('POST', '/projects', { name: title });
     todoistId = String(created.id);
-    console.log('[todoist-sync] decision: created Todoist project', title, todoistId);
+    debugLog('[todoist-sync] decision: created Todoist project', title, todoistId);
   }
   map.projects[spProjectId] = { todoistId, updated: Date.now() };
   map.todoistProjects[todoistId] = spProjectId;
@@ -266,11 +281,11 @@ async function ensureTodoistLabel(spTagId) {
   let entry;
   if (match) {
     entry = { todoistId: String(match.id), todoistName: match.name, updated: Date.now() };
-    console.log('[todoist-sync] decision: linked existing Todoist label by name match', match.name);
+    debugLog('[todoist-sync] decision: linked existing Todoist label by name match', match.name);
   } else {
     const created = await todoistRequest('POST', '/labels', { name: title });
     entry = { todoistId: String(created.id), todoistName: created.name, updated: Date.now() };
-    console.log('[todoist-sync] decision: created Todoist label', created.name);
+    debugLog('[todoist-sync] decision: created Todoist label', created.name);
   }
   map.tags[spTagId] = entry;
   map.todoistLabels[entry.todoistName.toLowerCase()] = spTagId;
@@ -295,7 +310,7 @@ async function ensureTodoistSection(spProjectId, todoistProjectId, sectionName) 
   let section;
   if (match) {
     section = { id: String(match.id), name: match.name };
-    console.log(
+    debugLog(
       '[todoist-sync] decision: linked existing Todoist section by name match',
       match.name,
       section.id,
@@ -306,7 +321,7 @@ async function ensureTodoistSection(spProjectId, todoistProjectId, sectionName) 
       project_id: todoistProjectId,
     });
     section = { id: String(created.id), name: created.name };
-    console.log(
+    debugLog(
       '[todoist-sync] decision: created Todoist section',
       section.name,
       'in project',
@@ -360,7 +375,7 @@ async function reconcileNewProjectsAndTags() {
     const tags = await PluginAPI.getAllTags();
     const map = await loadMap();
     for (const t of tags) {
-      if (map.tags[t.id]) continue;
+      if (t.id === 'TODAY' || map.tags[t.id]) continue; // TODAY is SP's virtual tag
       await ensureTodoistLabel(t.id);
     }
   } catch (e) {
@@ -376,7 +391,7 @@ async function reconcileNewProjectsAndTags() {
 async function closeReconciledDoneTask(todoistId, spTaskId) {
   try {
     await todoistRequest('POST', `/tasks/${todoistId}/close`, undefined);
-    console.log(
+    debugLog(
       '[todoist-sync] decision: closed Todoist task',
       todoistId,
       '- reason: reconciled local task was already marked done',
@@ -388,6 +403,22 @@ async function closeReconciledDoneTask(todoistId, spTaskId) {
     }
   } catch (e) {
     console.error('[todoist-sync] failed to close reconciled done task on Todoist', spTaskId, e);
+  }
+}
+
+/** Un-completing a task in SP has to reopen it on Todoist, or the next poll
+ * sees it missing from Todoist's active tasks and marks it done again. */
+async function reopenTodoistTask(todoistId, spTaskId) {
+  try {
+    await todoistRequest('POST', `/tasks/${todoistId}/reopen`, undefined);
+    debugLog('[todoist-sync] decision: reopened Todoist task', todoistId);
+    const map = await loadMap();
+    if (map.tasks[spTaskId]) {
+      map.tasks[spTaskId] = { ...map.tasks[spTaskId], doneSynced: false };
+      await saveMap(map);
+    }
+  } catch (e) {
+    console.error('[todoist-sync] failed to reopen Todoist task', spTaskId, e);
   }
 }
 
@@ -407,6 +438,9 @@ async function reconcileUnmappedTasks() {
       if (task.repeatCfgId) continue; // recurring tasks are out of scope, same as pushTaskToTodoist
       const existing = map.tasks[task.id];
 
+      // Deleted on Todoist and marked done here: don't recreate it there.
+      if (existing && existing.deleted && task.isDone) continue;
+
       if (!existing || !existing.todoistId || existing.deleted) {
         const todoistId = await pushTaskToTodoist(
           task,
@@ -416,6 +450,13 @@ async function reconcileUnmappedTasks() {
           await closeReconciledDoneTask(todoistId, task.id);
         }
         continue;
+      }
+
+      // Un-completed on another device, so no hook fired here.
+      if (!task.isDone && existing.doneSynced) {
+        // Re-read: it may have been completed again while this loop was running.
+        const fresh = (await PluginAPI.getTasks()).find((t) => t.id === task.id);
+        if (fresh && !fresh.isDone) await reopenTodoistTask(existing.todoistId, task.id);
       }
 
       // Already mapped - check for local changes since the last push that no
@@ -475,7 +516,7 @@ async function reconcileMissedCompletions() {
       await PluginAPI.updateTask(spTaskId, { isDone: true });
       map.tasks[spTaskId] = { ...entry, updated: Date.now(), doneSynced: true };
       changed = true;
-      console.log(
+      debugLog(
         '[todoist-sync] decision: marked SP task',
         spTaskId,
         'done - reason: Todoist task',
@@ -580,7 +621,7 @@ const _pushInFlight = new Map(); // spTaskId -> Promise<todoistId | null>
 async function pushTaskToTodoist(spTask, reason) {
   const inFlight = _pushInFlight.get(spTask.id);
   if (inFlight) {
-    console.log(
+    debugLog(
       '[todoist-sync] decision: joined already-in-flight push for SP task',
       spTask.id,
       'instead of starting a duplicate push - reason:',
@@ -598,7 +639,7 @@ async function pushTaskToTodoist(spTask, reason) {
 /** Done-state is handled by the complete/delete hooks, not here. */
 async function pushTaskToTodoistImpl(spTask, reason) {
   if (spTask.repeatCfgId) {
-    console.log('[todoist-sync] skip push: recurring task sync is out of scope', spTask.id);
+    debugLog('[todoist-sync] skip push: recurring task sync is out of scope', spTask.id);
     return null;
   }
 
@@ -617,7 +658,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
     // no independent project/section resolution or move-endpoint handling.
     const parentTask = await getSpTaskById(spTask.parentId);
     if (!parentTask) {
-      console.log(
+      debugLog(
         '[todoist-sync] skip push: subtask',
         spTask.id,
         "- parent task couldn't be found locally",
@@ -629,7 +670,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
       'ensuring parent exists for subtask push',
     );
     if (!parentTodoistId) {
-      console.log(
+      debugLog(
         '[todoist-sync] skip push: subtask',
         spTask.id,
         '- parent',
@@ -648,10 +689,10 @@ async function pushTaskToTodoistImpl(spTask, reason) {
 
     if (isUpdate) {
       await todoistRequest('POST', `/tasks/${existing.todoistId}`, contentFields);
-      map.tasks[spTask.id] = { todoistId: existing.todoistId, updated: Date.now() };
+      map.tasks[spTask.id] = { ...existing, updated: Date.now() };
       map.todoistTasks[existing.todoistId] = spTask.id;
       await saveMap(map);
-      console.log(
+      debugLog(
         '[todoist-sync] decision: updated Todoist subtask',
         existing.todoistId,
         '- reason:',
@@ -666,7 +707,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
     let todoistId;
     if (dupTodoistId) {
       todoistId = dupTodoistId;
-      console.log(
+      debugLog(
         '[todoist-sync] decision: adopted existing Todoist subtask',
         todoistId,
         'under',
@@ -680,7 +721,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
         parent_id: parentTodoistId,
       });
       todoistId = String(created.id);
-      console.log(
+      debugLog(
         '[todoist-sync] decision: created Todoist subtask',
         todoistId,
         'under',
@@ -697,7 +738,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
 
   const spProjectIdForLookup = spTask.projectId || INBOX_PROJECT_ID;
   if (!(await isProjectSynced(spProjectIdForLookup))) {
-    console.log(
+    debugLog(
       '[todoist-sync] skip push: task',
       spTask.id,
       '- project',
@@ -726,7 +767,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
         ? { section_id: todoistSectionId }
         : { project_id: todoistProjectId };
       await todoistRequest('POST', `/tasks/${existing.todoistId}/move`, moveBody);
-      console.log(
+      debugLog(
         '[todoist-sync] decision: moved Todoist task',
         existing.todoistId,
         todoistSectionId ? `to section "${sectionName}"` : `to project ${todoistProjectId}`,
@@ -734,14 +775,14 @@ async function pushTaskToTodoistImpl(spTask, reason) {
     }
 
     map.tasks[spTask.id] = {
-      todoistId: existing.todoistId,
+      ...existing,
       updated: Date.now(),
       lastProjectId: todoistProjectId,
       lastSectionId: todoistSectionId,
     };
     map.todoistTasks[existing.todoistId] = spTask.id;
     await saveMap(map);
-    console.log(
+    debugLog(
       '[todoist-sync] decision: updated Todoist task',
       existing.todoistId,
       '- reason:',
@@ -757,7 +798,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
   let todoistId;
   if (dupTodoistId) {
     todoistId = dupTodoistId;
-    console.log(
+    debugLog(
       '[todoist-sync] decision: adopted existing Todoist task',
       todoistId,
       '(matches an unmapped task already there - likely pushed by another active instance) instead of creating a duplicate - reason:',
@@ -770,7 +811,7 @@ async function pushTaskToTodoistImpl(spTask, reason) {
       ...(todoistSectionId ? { section_id: todoistSectionId } : {}),
     });
     todoistId = String(created.id);
-    console.log('[todoist-sync] decision: created Todoist task', todoistId, '- reason:', reason);
+    debugLog('[todoist-sync] decision: created Todoist task', todoistId, '- reason:', reason);
   }
   map.tasks[spTask.id] = {
     todoistId,
@@ -802,7 +843,7 @@ async function ensureSpProjectForTodoistProject(remoteProject) {
     map.projects[INBOX_PROJECT_ID] = { todoistId: String(remoteProject.id), updated: Date.now() };
     map.todoistProjects[String(remoteProject.id)] = INBOX_PROJECT_ID;
     await saveMap(map);
-    console.log('[todoist-sync] decision: linked Todoist Inbox to SP Inbox');
+    debugLog('[todoist-sync] decision: linked Todoist Inbox to SP Inbox');
     return INBOX_PROJECT_ID;
   }
 
@@ -811,10 +852,10 @@ async function ensureSpProjectForTodoistProject(remoteProject) {
   let spProjectId;
   if (match) {
     spProjectId = match.id;
-    console.log('[todoist-sync] decision: linked existing SP project by name match', match.title);
+    debugLog('[todoist-sync] decision: linked existing SP project by name match', match.title);
   } else {
     spProjectId = await PluginAPI.addProject({ title: remoteProject.name });
-    console.log('[todoist-sync] decision: created SP project', remoteProject.name);
+    debugLog('[todoist-sync] decision: created SP project', remoteProject.name);
   }
   map.projects[spProjectId] = { todoistId: String(remoteProject.id), updated: Date.now() };
   map.todoistProjects[String(remoteProject.id)] = spProjectId;
@@ -832,10 +873,10 @@ async function ensureSpTagForTodoistLabel(remoteLabel) {
   let spTagId;
   if (match) {
     spTagId = match.id;
-    console.log('[todoist-sync] decision: linked existing SP tag by name match', match.title);
+    debugLog('[todoist-sync] decision: linked existing SP tag by name match', match.title);
   } else {
     spTagId = await PluginAPI.addTag({ title: remoteLabel.name });
-    console.log('[todoist-sync] decision: created SP tag', remoteLabel.name);
+    debugLog('[todoist-sync] decision: created SP tag', remoteLabel.name);
   }
   map.tags[spTagId] = {
     todoistId: String(remoteLabel.id),
@@ -865,7 +906,7 @@ async function resolveSpTagId(labelName) {
   const map = await loadMap();
   const known = map.todoistLabels[labelName.toLowerCase()];
   if (known) return known;
-  console.log(
+  debugLog(
     '[todoist-sync] warning: label',
     labelName,
     'referenced by a task but not yet known locally; will link once it syncs as its own label change',
@@ -917,7 +958,7 @@ async function applyRemoteTaskChange(item) {
       if (isCurrentMapping) {
         await PluginAPI.updateTask(spTaskId, { isDone: true });
         map.tasks[spTaskId] = { ...map.tasks[spTaskId], deleted: true, updated: Date.now() };
-        console.log(
+        debugLog(
           '[todoist-sync] decision: marked SP task',
           spTaskId,
           'done - reason: Todoist task',
@@ -925,7 +966,7 @@ async function applyRemoteTaskChange(item) {
           'was deleted; marking done is less destructive than deleting',
         );
       } else {
-        console.log(
+        debugLog(
           '[todoist-sync] decision: removed stale mapping for Todoist task',
           todoistId,
           '- reason: deleted, but it was not SP task',
@@ -945,7 +986,7 @@ async function applyRemoteTaskChange(item) {
   if (item.parent_id) {
     spParentId = map.todoistTasks[String(item.parent_id)] || null;
     if (!spParentId) {
-      console.log(
+      debugLog(
         '[todoist-sync] skip: subtask',
         todoistId,
         '- parent',
@@ -959,7 +1000,7 @@ async function applyRemoteTaskChange(item) {
   const projectId = await resolveSpProjectId(item.project_id);
   const spProjectIdForLookup = projectId || INBOX_PROJECT_ID;
   if (!(await isProjectSynced(spProjectIdForLookup))) {
-    console.log(
+    debugLog(
       '[todoist-sync] skip: task',
       todoistId,
       '- project',
@@ -994,13 +1035,14 @@ async function applyRemoteTaskChange(item) {
       // have whatever partial fields the other instance's hook pushed.
       await PluginAPI.updateTask(newId, {
         notes: item.description || '',
-        projectId,
+        // SP rejects any projectId on a subtask: it follows its parent.
+        ...(!spParentId && projectId ? { projectId } : {}),
         tagIds,
         dueDay: dueDay || undefined,
         dueWithTime: dueWithTime || undefined,
         isDone: !!item.checked,
       });
-      console.log(
+      debugLog(
         '[todoist-sync] decision: adopted existing unmapped SP task',
         newId,
         '(likely created by another active instance) instead of creating a duplicate - reason: new Todoist task',
@@ -1017,8 +1059,11 @@ async function applyRemoteTaskChange(item) {
         dueDay: dueDay || undefined,
         isDone: !!item.checked,
         timeEstimate: todoistDurationToMsForImport(item.duration),
+        ...KEEP_TITLE,
       });
-      console.log(
+      // addTask takes no time of day, so set it separately.
+      if (dueWithTime) await PluginAPI.updateTask(newId, { dueWithTime });
+      debugLog(
         '[todoist-sync] decision: created SP task',
         newId,
         '- reason: new Todoist task',
@@ -1063,8 +1108,18 @@ async function applyRemoteTaskChange(item) {
     (mapEntry.lastProjectId || null) !== remoteProjectIdStr ||
     (mapEntry.lastSectionId || null) !== remoteSectionIdStr;
 
+  // SP rejects any projectId on a subtask: it follows its parent.
+  const projectChange = !spTask.parentId && projectId ? { projectId } : {};
+
+  const applyDoneState = async () => {
+    if (!doneMismatch) return;
+    await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
+    map.tasks[spTaskId] = { ...map.tasks[spTaskId], doneSynced: !!item.checked };
+    await saveMap(map);
+  };
+
   const applyLocationChange = async () => {
-    await PluginAPI.updateTask(spTaskId, { title, projectId });
+    await PluginAPI.updateTask(spTaskId, { title, ...projectChange }, KEEP_TITLE);
     map.tasks[spTaskId] = {
       ...map.tasks[spTaskId],
       lastProjectId: remoteProjectIdStr,
@@ -1072,7 +1127,7 @@ async function applyRemoteTaskChange(item) {
       updated: Date.now(),
     };
     await saveMap(map);
-    console.log(
+    debugLog(
       '[todoist-sync] decision: moved SP task',
       spTaskId,
       '- reason: Todoist task',
@@ -1083,18 +1138,18 @@ async function applyRemoteTaskChange(item) {
 
   if (localChangedSinceSync && remoteChangedSinceSync) {
     if (localUpdated >= remoteUpdated) {
-      console.log(
+      debugLog(
         '[todoist-sync] decision: conflict on task',
         spTaskId,
         '/',
         todoistId,
         '- both sides changed since last sync, local is newer - keeping SP version (it will push out on its own hook)',
       );
-      if (doneMismatch) await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
+      await applyDoneState();
       if (locationChanged) await applyLocationChange();
       return;
     }
-    console.log(
+    debugLog(
       '[todoist-sync] decision: conflict on task',
       spTaskId,
       '/',
@@ -1102,34 +1157,34 @@ async function applyRemoteTaskChange(item) {
       '- both sides changed since last sync, remote is newer - applying Todoist version',
     );
   } else if (!remoteChangedSinceSync) {
-    if (doneMismatch) await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
+    await applyDoneState();
     if (locationChanged) await applyLocationChange();
     return; // nothing else new from Todoist
   }
 
   const remoteEstimateMs = todoistDurationToMs(item.duration);
-  await PluginAPI.updateTask(spTaskId, {
+  const updates = {
     title,
     notes: item.description || '',
-    projectId,
+    ...projectChange,
     tagIds,
     dueDay,
     dueWithTime,
     // Only touch the estimate when Todoist actually has a duration set - an
     // absent duration on an update should leave a locally-set estimate alone.
     ...(remoteEstimateMs != null ? { timeEstimate: remoteEstimateMs } : {}),
-  });
-  if (doneMismatch) {
-    await PluginAPI.updateTask(spTaskId, { isDone: !!item.checked });
-  }
+  };
+  await PluginAPI.updateTask(spTaskId, updates, KEEP_TITLE);
+  await applyDoneState();
   map.tasks[spTaskId] = {
     todoistId,
+    doneSynced: !!item.checked,
     updated: Date.now(),
     lastProjectId: item.project_id ? String(item.project_id) : null,
     lastSectionId: item.section_id ? String(item.section_id) : null,
   };
   await saveMap(map);
-  console.log(
+  debugLog(
     '[todoist-sync] decision: updated SP task',
     spTaskId,
     '- reason: Todoist task',
@@ -1174,7 +1229,7 @@ async function applyRemoteTaskChangesInDependencyOrder(items) {
     }
   }
   for (const item of pending) {
-    console.log(
+    debugLog(
       '[todoist-sync] skip: task',
       item.id,
       "- parent",
@@ -1204,10 +1259,10 @@ async function pollTodoist() {
   try {
     const token = await PluginAPI.getSecret(TOKEN_SECRET_KEY);
     if (!token) {
-      console.log('[todoist-sync] poll skipped: no token configured');
+      debugLog('[todoist-sync] poll skipped: no token configured');
       return;
     }
-    console.log('[todoist-sync] poll: starting');
+    debugLog('[todoist-sync] poll: starting');
     await reconcileNewProjectsAndTags();
     await reconcileUnmappedTasks();
 
@@ -1221,9 +1276,11 @@ async function pollTodoist() {
     let itemsOk = true;
     try {
       for (const p of res.projects || []) {
+        if (p.is_deleted) continue;
         await ensureSpProjectForTodoistProject(p);
       }
       for (const l of res.labels || []) {
+        if (l.is_deleted) continue;
         await ensureSpTagForTodoistLabel(l);
       }
       itemsOk = await applyRemoteTaskChangesInDependencyOrder(res.items || []);
@@ -1238,11 +1295,11 @@ async function pollTodoist() {
       state.syncToken = res.sync_token || state.syncToken;
       await saveSyncState(state);
     } else {
-      console.log(
+      debugLog(
         '[todoist-sync] poll: not advancing sync token - one or more items failed to apply (will retry next poll)',
       );
     }
-    console.log(
+    debugLog(
       '[todoist-sync] poll: done. items:',
       (res.items || []).length,
       'projects:',
@@ -1257,7 +1314,7 @@ async function pollTodoist() {
 
 async function runPollSafely() {
   if (_isPolling) {
-    console.log('[todoist-sync] poll skipped: previous poll still in progress');
+    debugLog('[todoist-sync] poll skipped: previous poll still in progress');
     return;
   }
   try {
@@ -1278,9 +1335,9 @@ async function runPollSafely() {
 // ---------------------------------------------------------------------------
 
 PluginAPI.registerHook(PluginAPI.Hooks.TASK_CREATED, async (payload) => {
-  console.log('[todoist-sync] hook: taskCreated', payload);
+  debugLog('[todoist-sync] hook: taskCreated', payload.taskId || payload.taskIds);
   if (_isApplyingRemoteChanges) {
-    console.log('[todoist-sync] skip push: change originated from our own Todoist pull');
+    debugLog('[todoist-sync] skip push: change originated from our own Todoist pull');
     return;
   }
   try {
@@ -1291,9 +1348,9 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_CREATED, async (payload) => {
 });
 
 PluginAPI.registerHook(PluginAPI.Hooks.TASK_UPDATE, async (payload) => {
-  console.log('[todoist-sync] hook: taskUpdate', payload);
+  debugLog('[todoist-sync] hook: taskUpdate', payload.taskId || payload.taskIds);
   if (_isApplyingRemoteChanges) {
-    console.log('[todoist-sync] skip push: change originated from our own Todoist pull');
+    debugLog('[todoist-sync] skip push: change originated from our own Todoist pull');
     return;
   }
   // payload.changes carries the intended mutation (e.g. dueDay from dragging a
@@ -1303,6 +1360,12 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_UPDATE, async (payload) => {
   // Merging changes on top of task ensures we push what the user actually did.
   const effectiveTask = { ...payload.task, ...payload.changes };
   try {
+    if (payload.changes && payload.changes.isDone === false) {
+      const entry = (await loadMap()).tasks[effectiveTask.id];
+      if (entry && entry.todoistId && !entry.deleted) {
+        await reopenTodoistTask(entry.todoistId, effectiveTask.id);
+      }
+    }
     await pushTaskToTodoist(effectiveTask, 'SP task updated');
   } catch (e) {
     console.error('[todoist-sync] failed to push updated SP task', payload.taskId, e);
@@ -1310,9 +1373,9 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_UPDATE, async (payload) => {
 });
 
 PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
-  console.log('[todoist-sync] hook: taskComplete', payload);
+  debugLog('[todoist-sync] hook: taskComplete', payload.taskId || payload.taskIds);
   if (_isApplyingRemoteChanges) {
-    console.log('[todoist-sync] skip: change originated from our own Todoist pull');
+    debugLog('[todoist-sync] skip: change originated from our own Todoist pull');
     return;
   }
   const task = payload.task;
@@ -1324,7 +1387,7 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
       task_id: todoistId,
       content: `Time spent: ${timeStr}`,
     });
-    console.log(
+    debugLog(
       '[todoist-sync] decision: comment posted on Todoist task',
       todoistId,
       '- reason: SP task',
@@ -1333,7 +1396,12 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
       timeStr,
     );
     await todoistRequest('POST', `/tasks/${todoistId}/close`, undefined);
-    console.log(
+    const map = await loadMap();
+    if (map.tasks[task.id]) {
+      map.tasks[task.id] = { ...map.tasks[task.id], doneSynced: true };
+      await saveMap(map);
+    }
+    debugLog(
       '[todoist-sync] decision: closed Todoist task',
       todoistId,
       '- reason: SP task',
@@ -1346,33 +1414,36 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
 });
 
 PluginAPI.registerHook(PluginAPI.Hooks.TASK_DELETE, async (payload) => {
-  console.log('[todoist-sync] hook: taskDelete', payload);
+  debugLog('[todoist-sync] hook: taskDelete', payload.taskId || payload.taskIds);
   if (_isApplyingRemoteChanges) {
-    console.log('[todoist-sync] skip: change originated from our own Todoist pull');
+    debugLog('[todoist-sync] skip: change originated from our own Todoist pull');
     return;
   }
-  const map = await loadMap();
-  const existing = map.tasks[payload.taskId];
-  if (!existing || !existing.todoistId || existing.deleted) return;
-  try {
-    await todoistRequest('POST', `/tasks/${existing.todoistId}/close`, undefined);
-    console.log(
-      '[todoist-sync] decision: closed (not deleted) Todoist task',
-      existing.todoistId,
-      '- reason: SP task',
-      payload.taskId,
-      'was deleted; closing is less destructive',
-    );
-    delete map.todoistTasks[existing.todoistId];
-    map.tasks[payload.taskId] = { ...existing, deleted: true, updated: Date.now() };
-    await saveMap(map);
-  } catch (e) {
-    console.error('[todoist-sync] failed to close Todoist task after SP delete', payload.taskId, e);
+  // A single delete carries `taskId`, a bulk delete carries `taskIds`.
+  for (const taskId of payload.taskIds || [payload.taskId]) {
+    const map = await loadMap();
+    const existing = map.tasks[taskId];
+    if (!existing || !existing.todoistId || existing.deleted) continue;
+    try {
+      await todoistRequest('POST', `/tasks/${existing.todoistId}/close`, undefined);
+      debugLog(
+        '[todoist-sync] decision: closed (not deleted) Todoist task',
+        existing.todoistId,
+        '- reason: SP task',
+        taskId,
+        'was deleted; closing is less destructive',
+      );
+      delete map.todoistTasks[existing.todoistId];
+      map.tasks[taskId] = { ...existing, deleted: true, updated: Date.now() };
+      await saveMap(map);
+    } catch (e) {
+      console.error('[todoist-sync] failed to close Todoist task after SP delete', taskId, e);
+    }
   }
 });
 
 PluginAPI.registerHook(PluginAPI.Hooks.PROJECT_LIST_UPDATE, async (payload) => {
-  console.log('[todoist-sync] hook: projectListUpdate', payload);
+  debugLog('[todoist-sync] hook: projectListUpdate', payload.action);
   if (_isApplyingRemoteChanges) return;
   await reconcileNewProjectsAndTags();
 });
@@ -1390,7 +1461,7 @@ async function startPolling() {
   _pollTimer = setInterval(() => {
     runPollSafely();
   }, intervalMs);
-  console.log('[todoist-sync] polling every', Math.round(intervalMs / 1000), 'seconds');
+  debugLog('[todoist-sync] polling every', Math.round(intervalMs / 1000), 'seconds');
   runPollSafely();
 }
 
@@ -1468,7 +1539,7 @@ async function openConfigDialog() {
         if (value) {
           await PluginAPI.setSecret(TOKEN_SECRET_KEY, value);
           window.__todoistSyncStatus.tokenConfigured = true;
-          console.log('[todoist-sync] token saved. length:', value.length);
+          debugLog('[todoist-sync] token saved');
         }
 
         const intervalInput = document.getElementById(INTERVAL_INPUT_ID);
@@ -1529,7 +1600,7 @@ async function openConfigDialog() {
   if (result === 'Clear Token') {
     await PluginAPI.deleteSecret(TOKEN_SECRET_KEY);
     window.__todoistSyncStatus.tokenConfigured = false;
-    console.log('[todoist-sync] token cleared');
+    debugLog('[todoist-sync] token cleared');
     PluginAPI.showSnack({ msg: 'Todoist token cleared.', type: 'INFO' });
     if (_pollTimer) {
       clearInterval(_pollTimer);
@@ -1544,10 +1615,10 @@ PluginAPI.registerConfigHandler(() => {
 
 if (PluginAPI.onReady) {
   PluginAPI.onReady(async () => {
-    console.log('[todoist-sync] onReady fired');
+    debugLog('[todoist-sync] onReady fired');
     const token = await PluginAPI.getSecret(TOKEN_SECRET_KEY);
     window.__todoistSyncStatus.tokenConfigured = !!token;
-    console.log('[todoist-sync] token present on load:', !!token);
+    debugLog('[todoist-sync] token present on load:', !!token);
     if (token) {
       startPolling();
     }

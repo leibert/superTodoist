@@ -12,6 +12,8 @@ Both use the same plugin. Docker just gives you an always-on SP instance with it
 - [Layout](#layout)
 - [Option A — standalone plugin (desktop or web)](#option-a--standalone-plugin-desktop-or-web)
 - [Option B — run it 24/7 in Docker](#option-b--run-it-247-in-docker)
+- [What gets sent where](#what-gets-sent-where)
+- [Limitations](#limitations)
 - [CORS requirements](#cors-requirements)
 - [How the sync intervals work](#how-the-sync-intervals-work)
 - [Troubleshooting](#troubleshooting)
@@ -19,7 +21,7 @@ Both use the same plugin. Docker just gives you an always-on SP instance with it
 
 ## Prerequisites
 
-- **Option A:** Super Productivity `14.0.0+` (desktop app or a web build) and a Todoist account.
+- **Option A:** Super Productivity `18.14.0+` (desktop app or a web build) and a Todoist account.
 - **Option B:** Docker and the Docker Compose plugin plus a Todoist account. A Nextcloud or other WebDAV server used to sync to your local instance
 
 ## Layout
@@ -43,7 +45,17 @@ docker-compose.debug.yml Docker-only override: headed browser + noVNC, for visua
 3. Find the **Todoist Sync** card in the plugin list and turn its toggle on.
 4. Click the gear icon on that card, paste your Todoist API token (Todoist → Settings → Integrations → Developer), optionally adjust the poll interval and uncheck any projects you don't want synced, and click **Save**.
 
-Sync starts immediately (`onReady` checks for a token and begins polling) and continues as long as that SP instance/tab is open. Requires SP `14.0.0+` (see `manifest.json`).
+Sync starts immediately (`onReady` checks for a token and begins polling) and continues as long as that SP instance/tab is open. Requires SP `18.14.0+` (see `manifest.json`).
+
+## What gets sent where
+
+The plugin talks only to `api.todoist.com`. It sends task titles, notes, due dates, durations, done state, time spent (as a comment when you complete a task), project, section and tag names, and IDs. Your API token is kept in Super Productivity's local secret storage on that device: it is not synced or exported, and is not encrypted at rest.
+
+## Limitations
+
+- Recurring tasks are not synced.
+- The task ID map is stored in a single Super Productivity plugin data entry, which is capped at 256 KB. Deleted and completed tasks stay in it, so after roughly 1,200 synced tasks (lifetime total) new mappings will stop being saved.
+- Super Productivity versions below `20.0.0` read `#tag`, `@date` and `+project` in imported Todoist titles as their own short syntax.
 
 ## Option B — run it 24/7 in Docker
 
@@ -252,6 +264,8 @@ By default every project (SP's Inbox included) syncs in both directions. To limi
 
 ## Troubleshooting
 
+**Seeing what the plugin is doing.** Only errors are logged by default. Run `localStorage.setItem('todoistSyncDebug', '1')` in DevTools and reload to log every sync decision (the Docker bridge turns this on for you).
+
 **CORS errors (setup fails, or sync uploads fail intermittently).** See [CORS requirements](#cors-requirements) above.
 
 **Sync-conflict dialog appears unexpectedly.** Normal on a fresh profile pointed at a sync folder that already has data — see "Resetting local state" above.
@@ -260,7 +274,7 @@ By default every project (SP's Inbox included) syncs in both directions. To limi
 
 **Build hangs on `apt-get install` with no output.** Usually a debconf package (e.g. `tzdata`) prompting interactively with no terminal attached. `bridge/Dockerfile` already sets `DEBIAN_FRONTEND=noninteractive` on its `apt-get` step — keep that prefix if you add packages to that line.
 
-**Edited `plugin.js` but the running container isn't picking it up.** The plugin's code is cached in the browser profile's IndexedDB (`sp-bridge-profile` volume) once installed — `bootstrap.js`'s install check only looks for the plugin ID, not whether its code matches the current zip, so a restart alone won't pick up changes. Rebuild the zip (`cd todoist-sync-plugin && zip -j ../todoist-sync-plugin.zip manifest.json plugin.js`), click **Remove** on the Todoist Sync card in Settings → Plugins (via the debug/noVNC view), then `docker compose restart sp-bridge` to re-upload.
+**Edited `plugin.js` but the running container isn't picking it up.** The plugin's code is cached in the browser profile's IndexedDB (`sp-bridge-profile` volume) once installed — `bootstrap.js`'s install check only looks for the plugin ID, not whether its code matches the current zip, so a restart alone won't pick up changes. Rebuild the zip (`cd todoist-sync-plugin && zip -j ../todoist-sync-plugin.zip manifest.json plugin.js`) and upload it over the installed plugin from Settings → Plugins (via the debug/noVNC view; inside the container the file is `/data/todoist-sync-plugin.zip`). The same plugin ID replaces the old code. Don't click **Remove** first: removing a plugin also deletes its saved token, settings and task ID map, which can lead to duplicate tasks on the next sync.
 
 ## License
 
