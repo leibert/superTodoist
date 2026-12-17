@@ -947,39 +947,50 @@ async function getSpTaskById(taskId) {
  * unmapped Todoist task with matching content first closes most of that
  * window - not all of it: two instances could still both check before either
  * has created, since Todoist's API has no atomic check-and-create. */
-async function findUnmappedTodoistTaskByContent(map, content, { projectId, sectionId, parentId }) {
+// Devices' clocks can differ; allow this much when comparing an SP task's
+// creation time with Todoist's.
+const ADOPT_CLOCK_SLACK_MS = 5 * 60 * 1000;
+
+/** Looks for an unlinked Todoist task that is this SP task, so it is linked
+ * instead of created twice. Returns { id, projectId, sectionId } or null.
+ *
+ * Same project (and section), or same parent for a subtask: an exact title
+ * match is enough. That covers a link lost between devices and the first
+ * sync of lists that already share tasks.
+ *
+ * Anywhere else in the account: only when exactly one unlinked task has the
+ * title and Todoist created it after the SP task existed - i.e. it was pushed
+ * from this task, moved, and then lost its link. An older task with the same
+ * title (a common one like "Call mom") is a different task. */
+async function findUnmappedTodoistTaskByContent(
+  map,
+  content,
+  { projectId, sectionId, parentId, createdAt },
+) {
   const isUnmappedMatch = (t) => {
     if (map.todoistTasks[String(t.id)]) return false; // already mapped to some SP task
     return t.content === content;
   };
+  const found = (t) => ({
+    id: String(t.id),
+    projectId: t.project_id ? String(t.project_id) : null,
+    sectionId: t.section_id ? String(t.section_id) : null,
+  });
   // Errors propagate: creating the task anyway when the check failed is how
   // duplicates get made. The caller retries on a later poll.
-  {
-    const scopedList = await listActiveTodoistTasks(parentId ? { parentId } : { projectId });
-    const scopedMatch = scopedList.find(
-      (t) =>
-        isUnmappedMatch(t) &&
-        (parentId || (t.section_id ? String(t.section_id) : null) === (sectionId || null)),
-    );
-    if (scopedMatch) return String(scopedMatch.id);
+  const scopedList = await listActiveTodoistTasks(parentId ? { parentId } : { projectId });
+  const scopedMatch = scopedList.find(
+    (t) =>
+      isUnmappedMatch(t) &&
+      (parentId || (t.section_id ? String(t.section_id) : null) === (sectionId || null)),
+  );
+  if (scopedMatch) return found(scopedMatch);
+  if (parentId || !createdAt) return null;
 
-    // A task captured to one project (e.g. Inbox) and later filed into a
-    // different one before its map entry was lost won't show up in the
-    // project-scoped search above - the orphaned Todoist task is still
-    // sitting wherever it was originally created, not wherever the SP task
-    // lives now. Fall back to an account-wide search so a move doesn't
-    // defeat duplicate detection. Only meaningful for top-level tasks -
-    // subtasks are inherently scoped to their (already-resolved) parent.
-    // Section isn't checked here since the whole point is the task may now
-    // be filed somewhere with a different (or no) section than before.
-    if (!parentId) {
-      const allList = await listActiveTodoistTasks({});
-      const anyMatch = allList.find(isUnmappedMatch);
-      if (anyMatch) return String(anyMatch.id);
-    }
-
-    return null;
-  }
+  const matches = (await listActiveTodoistTasks({})).filter(isUnmappedMatch);
+  if (matches.length !== 1) return null;
+  const addedAt = matches[0].added_at ? new Date(matches[0].added_at).getTime() : NaN;
+  return addedAt >= createdAt - ADOPT_CLOCK_SLACK_MS ? found(matches[0]) : null;
 }
 
 /** Single-flight guard, keyed by SP task id: a brand-new task's TASK_CREATE
@@ -1081,12 +1092,12 @@ async function pushTaskToTodoistImpl(spTask, reason) {
       return existing.todoistId;
     }
 
-    const dupTodoistId = await findUnmappedTodoistTaskByContent(map, contentFields.content, {
+    const dup = await findUnmappedTodoistTaskByContent(map, contentFields.content, {
       parentId: parentTodoistId,
     });
     let todoistId;
-    if (dupTodoistId) {
-      todoistId = dupTodoistId;
+    if (dup) {
+      todoistId = dup.id;
       debugLog(
         '[todoist-sync] decision: adopted existing Todoist subtask',
         todoistId,
@@ -1179,19 +1190,30 @@ async function pushTaskToTodoistImpl(spTask, reason) {
     return existing.todoistId;
   }
 
-  const dupTodoistId = await findUnmappedTodoistTaskByContent(map, contentFields.content, {
+  const dup = await findUnmappedTodoistTaskByContent(map, contentFields.content, {
     projectId: todoistProjectId,
     sectionId: todoistSectionId,
+    createdAt: spTask.created,
   });
   let todoistId;
-  if (dupTodoistId) {
-    todoistId = dupTodoistId;
+  if (dup) {
+    todoistId = dup.id;
     debugLog(
       '[todoist-sync] decision: adopted existing Todoist task',
       todoistId,
       '(matches an unmapped task already there - likely pushed by another active instance) instead of creating a duplicate - reason:',
       reason,
     );
+    // Found elsewhere in the account: move it to where the SP task is now, so
+    // both sides agree and a later pull doesn't move the SP task instead.
+    if (dup.projectId !== todoistProjectId || dup.sectionId !== todoistSectionId) {
+      await todoistRequest(
+        'POST',
+        `/tasks/${todoistId}/move`,
+        todoistSectionId ? { section_id: todoistSectionId } : { project_id: todoistProjectId },
+      );
+      debugLog('[todoist-sync] decision: moved adopted Todoist task', todoistId);
+    }
   } else if (canQueue()) {
     return queueTaskCreate(
       spTask.id,
