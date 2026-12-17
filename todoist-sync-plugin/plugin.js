@@ -9,9 +9,8 @@ function debugLog(...args) {
 
 debugLog('[todoist-sync] plugin.js loaded');
 
-// Exposed on window so external tooling (e.g. a headless-deployment bootstrap
-// script) can read plugin status via page.evaluate() without scraping the DOM.
-window.__todoistSyncStatus = {
+// Latest sync status: whether a token is set, the last poll and its outcome.
+const syncStatus = {
   tokenConfigured: false,
   lastPollAt: null,
   lastPollOk: null,
@@ -672,7 +671,7 @@ function canQueue() {
 }
 
 /** Sync API command ids: any unique string. crypto.randomUUID is missing on
- * plain-http pages such as the Docker web build. */
+ * plain-http pages, such as a self-hosted web build. */
 function makeUuid() {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0;
@@ -885,7 +884,7 @@ async function reconcileMissedCompletions() {
     ) {
       const msg = `Todoist's task list is missing ${missing.length} of ${open.length} linked open tasks; not marking them done. If they really are finished in Todoist, complete them in Super Productivity.`;
       console.error('[todoist-sync]', msg);
-      window.__todoistSyncStatus.lastWarning = msg;
+      syncStatus.lastWarning = msg;
       return;
     }
 
@@ -1757,14 +1756,14 @@ async function runPollSafely() {
   }
   try {
     await pollTodoist();
-    window.__todoistSyncStatus.lastPollAt = Date.now();
-    window.__todoistSyncStatus.lastPollOk = true;
-    window.__todoistSyncStatus.lastError = null;
+    syncStatus.lastPollAt = Date.now();
+    syncStatus.lastPollOk = true;
+    syncStatus.lastError = null;
   } catch (e) {
     console.error('[todoist-sync] poll failed', e);
-    window.__todoistSyncStatus.lastPollAt = Date.now();
-    window.__todoistSyncStatus.lastPollOk = false;
-    window.__todoistSyncStatus.lastError = String((e && e.message) || e);
+    syncStatus.lastPollAt = Date.now();
+    syncStatus.lastPollOk = false;
+    syncStatus.lastError = String((e && e.message) || e);
   }
 }
 
@@ -1976,7 +1975,7 @@ async function openConfigDialog() {
         const value = tokenInput && tokenInput.value ? tokenInput.value.trim() : '';
         if (value) {
           await PluginAPI.setSecret(TOKEN_SECRET_KEY, value);
-          window.__todoistSyncStatus.tokenConfigured = true;
+          syncStatus.tokenConfigured = true;
           debugLog('[todoist-sync] token saved');
         }
 
@@ -2037,7 +2036,7 @@ async function openConfigDialog() {
 
   if (result === 'Clear Token') {
     await PluginAPI.deleteSecret(TOKEN_SECRET_KEY);
-    window.__todoistSyncStatus.tokenConfigured = false;
+    syncStatus.tokenConfigured = false;
     debugLog('[todoist-sync] token cleared');
     PluginAPI.showSnack({ msg: 'Todoist token cleared.', type: 'INFO' });
     if (_pollTimer) {
@@ -2055,7 +2054,7 @@ if (PluginAPI.onReady) {
   PluginAPI.onReady(async () => {
     debugLog('[todoist-sync] onReady fired');
     const token = await PluginAPI.getSecret(TOKEN_SECRET_KEY);
-    window.__todoistSyncStatus.tokenConfigured = !!token;
+    syncStatus.tokenConfigured = !!token;
     debugLog('[todoist-sync] token present on load:', !!token);
     if (token) {
       startPolling();

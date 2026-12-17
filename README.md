@@ -11,7 +11,6 @@ A Super Productivity plugin (`todoist-sync-plugin`) that syncs tasks, projects a
 - [Limitations](#limitations)
 - [How sync works](#how-sync-works)
 - [Troubleshooting](#troubleshooting)
-- [Docker](#docker)
 - [License](#license)
 
 ## Prerequisites
@@ -65,10 +64,6 @@ By default every project (Inbox included) syncs both ways. To limit sync, unchec
 **Seeing what the plugin is doing.** Only errors are logged by default. Run `localStorage.setItem('todoistSyncDebug', '1')` in DevTools and reload to log every sync decision.
 
 **Tasks completed in Todoist stay open.** Check the console for the "missing … linked open tasks" message described under [Limitations](#limitations).
-
-## Docker
-
-The Docker setup that runs Super Productivity headless 24/7 with this plugin is on the [`docker-deployment`](https://github.com/leibert/superTodoist/tree/docker-deployment) branch while the plugin itself gets the focus here.
 
 ## License
 
