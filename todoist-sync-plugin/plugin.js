@@ -23,7 +23,6 @@ const TOKEN_INPUT_ID = 'todoist-sync-token-input';
 const INTERVAL_INPUT_ID = 'todoist-sync-interval-input';
 const PROJECTS_LIST_ID = 'todoist-sync-projects-list';
 const PROJECT_CHECKBOX_DATA_ATTR = 'data-todoist-sync-project-id';
-const MAP_KEY = 'idMap';
 const SETTINGS_KEY = 'settings';
 const SYNC_STATE_KEY = 'syncState';
 const TODOIST_API_BASE = 'https://api.todoist.com/api/v1';
@@ -45,24 +44,210 @@ function emptyMap() {
   };
 }
 
-let _mapCache = null;
+// The ID map is stored across several plugin data entries, because SP caps
+// each one at 256 KB. Task links are spread over TASK_BUCKETS entries by a
+// hash of the SP task id; project, section and tag links share one more.
+// The reverse index todoistTasks is rebuilt from the task links on load.
+//
+// saveMap() writes only the links that changed, merged into what is stored at
+// that moment, so two devices changing different tasks don't overwrite each
+// other's links. Format 1 kept the whole map in one 'idMap' entry; it is
+// migrated on first load.
+const LEGACY_MAP_KEY = 'idMap';
+const LINKS_KEY = 'links';
+const MAP_FORMAT = 2;
+const TASK_BUCKETS = 64;
+const LINK_COLLECTIONS = ['projects', 'todoistProjects', 'tags', 'todoistLabels'];
+const STORED_COLLECTIONS = ['tasks', ...LINK_COLLECTIONS];
+
+function bucketKeyForIndex(i) {
+  return `tasks-${String(i).padStart(2, '0')}`;
+}
+
+/** FNV-1a hash of the SP task id, so a task always lands in the same entry. */
+function taskBucketKey(spTaskId) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < spTaskId.length; i++) {
+    h ^= spTaskId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return bucketKeyForIndex(h % TASK_BUCKETS);
+}
+
+function storageKeyFor(collection, id) {
+  return collection === 'tasks' ? taskBucketKey(id) : LINKS_KEY;
+}
+
+function parseStored(raw, key) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    console.error('[todoist-sync] ignoring unreadable stored data', key, e);
+    return null;
+  }
+}
+
+function rebuildTodoistTaskIndex(map) {
+  map.todoistTasks = {};
+  for (const [spTaskId, entry] of Object.entries(map.tasks)) {
+    if (entry && entry.todoistId && !entry.deleted) map.todoistTasks[entry.todoistId] = spTaskId;
+  }
+}
+
+/** Reads every entry; returns each link as a JSON string, keyed by collection and id. */
+async function readStoredLinks() {
+  const snapshot = {};
+  for (const c of STORED_COLLECTIONS) snapshot[c] = {};
+  const links = parseStored(await PluginAPI.loadSyncedData(LINKS_KEY), LINKS_KEY) || {};
+  for (const c of LINK_COLLECTIONS) {
+    for (const [id, entry] of Object.entries(links[c] || {})) snapshot[c][id] = JSON.stringify(entry);
+  }
+  for (let i = 0; i < TASK_BUCKETS; i++) {
+    const key = bucketKeyForIndex(i);
+    const bucket = parseStored(await PluginAPI.loadSyncedData(key), key) || {};
+    for (const [id, entry] of Object.entries(bucket)) snapshot.tasks[id] = JSON.stringify(entry);
+  }
+  return snapshot;
+}
+
+let _mapCache = null; // the one live map object every caller shares
+let _stored = null; // what this device last read or wrote, as in readStoredLinks()
+let _mapLoading = null;
+// Saves and refreshes run one at a time, so a read-merge-write of an entry
+// never interleaves with another one on this device.
+let _storageQueue = Promise.resolve();
+
+function enqueueStorage(fn) {
+  const run = _storageQueue.then(fn);
+  _storageQueue = run.catch(() => undefined);
+  return run;
+}
 
 async function loadMap() {
   if (_mapCache) return _mapCache;
-  const raw = await PluginAPI.loadSyncedData(MAP_KEY);
-  _mapCache = raw ? JSON.parse(raw) : emptyMap();
-  return _mapCache;
+  if (!_mapLoading) {
+    _mapLoading = initMap().finally(() => {
+      _mapLoading = null;
+    });
+  }
+  return _mapLoading;
 }
 
-async function saveMap(map) {
+async function initMap() {
+  const snapshot = await readStoredLinks();
+  const map = emptyMap();
+  for (const c of STORED_COLLECTIONS) {
+    for (const [id, json] of Object.entries(snapshot[c])) map[c][id] = JSON.parse(json);
+  }
+
+  const legacy = parseStored(await PluginAPI.loadSyncedData(LEGACY_MAP_KEY), LEGACY_MAP_KEY);
+  const needsMigration = !!(legacy && legacy.tasks);
+  if (needsMigration) {
+    // Links already in the new format win: they are newer than the old map.
+    for (const c of STORED_COLLECTIONS) {
+      for (const [id, entry] of Object.entries(legacy[c] || {})) {
+        if (!(id in map[c])) map[c][id] = entry;
+      }
+    }
+  }
+  rebuildTodoistTaskIndex(map);
+  _stored = snapshot;
   _mapCache = map;
-  await PluginAPI.persistDataSynced(JSON.stringify(map), MAP_KEY);
+
+  if (needsMigration) {
+    await saveMap(map);
+    // Leaves a marker instead of the old map: a device still on 1.1.0 or
+    // older then fails loudly instead of syncing from stale links.
+    await PluginAPI.persistDataSynced(
+      JSON.stringify({ migratedToFormat: MAP_FORMAT }),
+      LEGACY_MAP_KEY,
+    );
+    debugLog('[todoist-sync] migrated id map to format', MAP_FORMAT);
+  }
+  return map;
 }
 
-PluginAPI.registerHook(PluginAPI.Hooks.PERSISTED_DATA_CHANGED, async () => {
-  const raw = await PluginAPI.loadSyncedData(MAP_KEY);
-  _mapCache = raw ? JSON.parse(raw) : _mapCache;
-  debugLog('[todoist-sync] id map reloaded after remote sync');
+function saveMap(map) {
+  return enqueueStorage(() => writeChangedLinks(map));
+}
+
+async function writeChangedLinks(map) {
+  const changesByKey = new Map(); // storage key -> [{ c, id, json }] (json null = removed)
+  const note = (c, id, json) => {
+    const key = storageKeyFor(c, id);
+    if (!changesByKey.has(key)) changesByKey.set(key, []);
+    changesByKey.get(key).push({ c, id, json });
+  };
+  for (const c of STORED_COLLECTIONS) {
+    const current = map[c];
+    const stored = _stored[c];
+    for (const id of Object.keys(current)) {
+      const json = JSON.stringify(current[id]);
+      if (stored[id] !== json) note(c, id, json);
+    }
+    for (const id of Object.keys(stored)) {
+      if (!(id in current)) note(c, id, null);
+    }
+  }
+
+  for (const [key, changes] of changesByKey) {
+    // Merge into what is stored now, which may hold other devices' changes.
+    const entry = parseStored(await PluginAPI.loadSyncedData(key), key) || {};
+    for (const { c, id, json } of changes) {
+      const target = key === LINKS_KEY ? (entry[c] = entry[c] || {}) : entry;
+      if (json === null) delete target[id];
+      else target[id] = JSON.parse(json);
+    }
+    if (key === LINKS_KEY) entry.format = MAP_FORMAT;
+    await PluginAPI.persistDataSynced(JSON.stringify(entry), key);
+    for (const { c, id, json } of changes) {
+      if (json === null) delete _stored[c][id];
+      else _stored[c][id] = json;
+    }
+  }
+}
+
+/** Takes in links another device changed, unless this device changed the same
+ * link and hasn't saved it yet (that one is written on the next save). */
+async function refreshMapFromStorage() {
+  if (!_mapCache) return;
+  const map = _mapCache;
+  const snapshot = await readStoredLinks();
+  let changed = 0;
+  for (const c of STORED_COLLECTIONS) {
+    const ids = new Set([...Object.keys(snapshot[c]), ...Object.keys(_stored[c])]);
+    for (const id of ids) {
+      const remote = snapshot[c][id];
+      const known = _stored[c][id];
+      if (remote === known) continue;
+      const local = id in map[c] ? JSON.stringify(map[c][id]) : undefined;
+      if (local === known) {
+        if (remote === undefined) delete map[c][id];
+        else map[c][id] = JSON.parse(remote);
+        changed++;
+      }
+      if (remote === undefined) delete _stored[c][id];
+      else _stored[c][id] = remote;
+    }
+  }
+  if (changed) {
+    rebuildTodoistTaskIndex(map);
+    debugLog('[todoist-sync] took in', changed, 'id map changes from another device');
+  }
+}
+
+// Fires after this plugin's data changes, from this device or through sync.
+// Debounced: a sync batch or a burst of local saves becomes one refresh.
+let _refreshTimer = null;
+PluginAPI.registerHook(PluginAPI.Hooks.PERSISTED_DATA_CHANGED, () => {
+  if (!_mapCache) return;
+  clearTimeout(_refreshTimer);
+  _refreshTimer = setTimeout(() => {
+    enqueueStorage(refreshMapFromStorage).catch((e) =>
+      console.error('[todoist-sync] failed to refresh id map', e),
+    );
+  }, 1000);
 });
 
 async function loadSettings() {
