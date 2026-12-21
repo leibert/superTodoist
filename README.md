@@ -57,7 +57,7 @@ Moving a task to another Todoist project or section is picked up on the next pol
 
 Before creating a task on the other side, the plugin looks for an unlinked task with the same title so it links instead of duplicating: in the same project (or under the same parent) any exact match counts; elsewhere in Todoist only a single match that Todoist created after the Super Productivity task does, and it is then moved to match.
 
-By default every project (Inbox included) syncs both ways. To limit sync, uncheck projects in the plugin's settings. An excluded project is still mirrored as an empty project on the other side, so you can opt back in later; only its tasks are skipped. New projects are included until you've excluded at least one, after which they start excluded until you check them.
+By default every project (Inbox included) syncs both ways. To limit sync, uncheck projects in the plugin's settings. A project you uncheck is skipped entirely: it isn't created on Todoist and none of its tasks sync either way. A project that already exists on both sides is left as it is. New Todoist projects still appear in Super Productivity, so you can choose whether to sync them. New projects are included until you've excluded at least one, after which they start excluded until you check them.
 
 ## Troubleshooting
 
