@@ -581,6 +581,8 @@ async function reconcileNewProjectsAndTags() {
     const map = await loadMap();
     for (const p of projects) {
       if (p.isArchived || map.projects[p.id]) continue;
+      // Unchecked in the settings: skipped entirely, so not created on Todoist.
+      if (!(await isProjectSynced(p.id))) continue;
       await ensureTodoistProjectForSpProject(p.id);
     }
   } catch (e) {
